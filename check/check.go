@@ -9,7 +9,7 @@
 //
 // Two things differ from lego. The authoritative nameservers are reached by
 // address: their names are resolved on the configured recursive nameservers,
-// IPv4 comes first and a query that times out is sent once more. And an
+// IPv4 comes first and one query per check that times out is sent again. And an
 // answer to an authoritative query that lacks the AA flag is pointed out in
 // the detail, because that is what a network that intercepts DNS looks like
 // (nginxui/plugin-dns01#9).
@@ -167,10 +167,19 @@ type client struct {
 
 	// lookupIP resolves a nameserver name through the system resolver.
 	lookupIP func(ctx context.Context, network, host string) ([]net.IP, error)
+	// retried is set once a query to an authoritative nameserver that timed
+	// out was sent again. A check retries once, not once per nameserver: the
+	// host gives one check 30 seconds, and a check that waits longer loses its
+	// detail.
+	retried bool
 	// ipv6First is set once an IPv6 address answered after an IPv4 address
 	// of the same nameserver timed out, so that the remaining nameservers of
-	// this check do not each wait for IPv4 again.
+	// this check are asked over IPv6 first. It lasts for this check only.
 	ipv6First bool
+	// noAAAA is set once a recursive nameserver left an AAAA lookup
+	// unanswered, so that the lookup is not waited for again for every other
+	// nameserver of the zone.
+	noAAAA bool
 }
 
 func newClient(opts Options) *client {
@@ -399,14 +408,18 @@ func (c *client) checkNameservers(ctx context.Context, fqdn string, nameservers 
 // queryAuthoritative asks one authoritative nameserver for the TXT record of
 // fqdn. The nameserver is reached by address, in the order nameserverAddrs
 // gives. An address that cannot be reached at all, such as an IPv4 address on
-// a host without IPv4, costs no time and the next one is asked. A query that
-// times out is sent once more: to the next address that can be reached, or to
-// the same address when there is no other. A second timeout fails the query,
-// so a nameserver that does not answer costs two timeouts at most.
+// a host without IPv4, costs no time and the next one is asked.
+//
+// The first query of a check that times out is sent once more: to an address
+// of the other family when the nameserver has one that can be reached, since
+// a family that is routed but leads nowhere fails for every address of it,
+// then to another address of the same family, then to the same address. Any
+// other timeout fails the query as it did before, so the retry adds one
+// timeout to a check at most.
 func (c *client) queryAuthoritative(ctx context.Context, fqdn, ns string) (*dns.Msg, error) {
 	target := net.JoinHostPort(strings.TrimSuffix(ns, "."), c.nsPort)
 
-	addrs, err := c.nameserverAddrs(ctx, ns)
+	queue, err := c.nameserverAddrs(ctx, ns)
 	if err != nil {
 		return nil, fmt.Errorf("DNS call to %s failed: %w", target, err)
 	}
@@ -418,7 +431,10 @@ func (c *client) queryAuthoritative(ctx context.Context, fqdn, ns string) (*dns.
 		lastErr  error
 	)
 
-	for _, addr := range addrs {
+	for len(queue) > 0 {
+		addr := queue[0]
+		queue = queue[1:]
+
 		r, err := c.send(ctx, msg.Copy(), net.JoinHostPort(addr.String(), c.nsPort))
 		if err == nil {
 			if timedOut.Is4() && addr.Is6() {
@@ -429,21 +445,28 @@ func (c *client) queryAuthoritative(ctx context.Context, fqdn, ns string) (*dns.
 		lastErr = err
 
 		if ctx.Err() != nil {
+			timedOut = netip.Addr{}
 			break
 		}
 		if !isTimeout(err) {
 			continue
 		}
-		if timedOut.IsValid() {
+		if c.retried {
 			timedOut = netip.Addr{}
 			break
 		}
+
+		c.retried = true
 		timedOut = addr
+		// Stable, so the order is kept within a family.
+		slices.SortStableFunc(queue, func(a, b netip.Addr) int {
+			return familyOrder(a, b, addr.Is4() != a.Is4())
+		})
 	}
 
-	// No other address answered and the retry is still unused: ask the address
-	// that timed out again.
-	if timedOut.IsValid() && ctx.Err() == nil {
+	// No other address could be reached: the retry goes to the address that
+	// timed out.
+	if timedOut.IsValid() {
 		r, err := c.send(ctx, msg.Copy(), net.JoinHostPort(timedOut.String(), c.nsPort))
 		if err == nil {
 			return r, nil
@@ -452,6 +475,19 @@ func (c *client) queryAuthoritative(ctx context.Context, fqdn, ns string) (*dns.
 	}
 
 	return nil, fmt.Errorf("DNS call to %s failed: %w", target, lastErr)
+}
+
+// familyOrder compares two addresses by family only. aFirst tells whether the
+// family of a is the one to put first.
+func familyOrder(a, b netip.Addr, aFirst bool) int {
+	switch {
+	case a.Is4() == b.Is4():
+		return 0
+	case aFirst:
+		return -1
+	default:
+		return 1
+	}
 }
 
 // isTimeout tells a query that got no answer in time from one that failed
@@ -499,20 +535,9 @@ func (c *client) nameserverAddrs(ctx context.Context, ns string) ([]netip.Addr, 
 		return nil, fmt.Errorf("no address found for %s", host)
 	}
 
-	preferred := netip.Addr.Is4
-	if c.ipv6First {
-		preferred = netip.Addr.Is6
-	}
 	// Stable, so the order the resolver gave is kept within a family.
 	slices.SortStableFunc(addrs, func(a, b netip.Addr) int {
-		switch {
-		case preferred(a) == preferred(b):
-			return 0
-		case preferred(a):
-			return -1
-		default:
-			return 1
-		}
+		return familyOrder(a, b, a.Is4() != c.ipv6First)
 	})
 	return addrs, nil
 }
@@ -522,32 +547,44 @@ func (c *client) nameserverAddrs(ctx context.Context, ns string) ([]netip.Addr, 
 // records. The AAAA lookup then goes to the nameserver that had the A records
 // and to no other: most nameserver names have no AAAA record, and that must not
 // send the lookup on to every other recursive nameserver, one of which may be
-// down and cost a timeout for each nameserver of the zone.
+// down and cost a timeout for each nameserver of the zone. For the same reason
+// a nameserver that has IPv4 addresses goes without its AAAA lookup once such
+// a lookup got no answer in this check.
 func (c *client) lookupOnRecursive(ctx context.Context, name string) []netip.Addr {
-	var addrs []netip.Addr
+	for _, ns := range c.recursive {
+		addrs, _ := c.lookupAddrs(ctx, name, dns.TypeA, ns)
+		if len(addrs) == 0 {
+			continue
+		}
+		if c.noAAAA {
+			return addrs
+		}
 
-	servers := c.recursive
-	for i, ns := range servers {
-		if addrs = c.lookupAddrs(ctx, name, dns.TypeA, ns); len(addrs) > 0 {
-			servers = servers[i : i+1]
-			break
+		v6, err := c.lookupAddrs(ctx, name, dns.TypeAAAA, ns)
+		if err != nil {
+			c.noAAAA = true
+		}
+		return append(addrs, v6...)
+	}
+
+	for _, ns := range c.recursive {
+		if addrs, _ := c.lookupAddrs(ctx, name, dns.TypeAAAA, ns); len(addrs) > 0 {
+			return addrs
 		}
 	}
 
-	for _, ns := range servers {
-		if v6 := c.lookupAddrs(ctx, name, dns.TypeAAAA, ns); len(v6) > 0 {
-			return append(addrs, v6...)
-		}
-	}
-
-	return addrs
+	return nil
 }
 
 // lookupAddrs returns the addresses one recursive nameserver has for a name.
-func (c *client) lookupAddrs(ctx context.Context, name string, rtype uint16, ns string) []netip.Addr {
+// The error tells that the nameserver did not answer at all.
+func (c *client) lookupAddrs(ctx context.Context, name string, rtype uint16, ns string) ([]netip.Addr, error) {
 	r, err := c.send(ctx, newQuery(name, rtype, true), ns)
-	if err != nil || r == nil || r.Rcode != dns.RcodeSuccess {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if r == nil || r.Rcode != dns.RcodeSuccess {
+		return nil, nil
 	}
 
 	var addrs []netip.Addr
@@ -563,7 +600,7 @@ func (c *client) lookupAddrs(ctx context.Context, name string, rtype uint16, ns 
 			addrs = append(addrs, addr.Unmap())
 		}
 	}
-	return addrs
+	return addrs, nil
 }
 
 func containsTXT(msg *dns.Msg, value string) bool {

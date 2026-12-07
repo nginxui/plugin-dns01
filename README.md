@@ -104,8 +104,9 @@ What to do, best first:
 
 To reach the authoritative nameservers the check resolves their names through
 `recursive_nameservers` when the setting is filled, and through the system
-resolver otherwise. It queries their IPv4 addresses first, and sends a query
-that timed out once more, to another address of the nameserver when it has one.
+resolver otherwise. It queries their IPv4 addresses first. The first query of
+a check that times out is sent once more, to an IPv6 address of the nameserver
+when it has one, otherwise to another or the same IPv4 address.
 `recursive_nameservers` does not get around a redirect of port 53, which
 catches the queries to those resolvers as well.
 

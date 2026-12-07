@@ -41,6 +41,9 @@ type fakeZone struct {
 	// drop is how many authoritative queries get no answer at all, counted
 	// from the first one. Negative leaves every one unanswered.
 	drop int
+	// dropNth lists further authoritative queries that get no answer, the
+	// first query being 1.
+	dropNth []int
 
 	// nsNames are the zone's nameservers. Empty means the IP literal
 	// 127.0.0.1, which needs no lookup.
@@ -69,7 +72,7 @@ func (z *fakeZone) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 		n := z.authoritative
 		z.mu.Unlock()
 
-		if z.drop < 0 || n <= z.drop {
+		if z.drop < 0 || n <= z.drop || slices.Contains(z.dropNth, n) {
 			return
 		}
 
@@ -455,15 +458,16 @@ func TestTwoTimeoutsFailTheCheck(t *testing.T) {
 	}
 }
 
-// When the IPv4 address times out, the retry goes to the IPv6 address, and the
-// next nameserver is asked over IPv6 right away instead of waiting for IPv4
-// again.
+// When an IPv4 address times out, the retry goes to the IPv6 address, not to
+// the nameserver's next IPv4 address: on a host whose IPv4 is routed but leads
+// nowhere that one would time out as well. The next nameserver is then asked
+// over IPv6 right away instead of waiting for IPv4 again.
 func TestRetryGoesToTheOtherAddressFamily(t *testing.T) {
 	t.Parallel()
 
 	v4 := &fakeZone{
 		value: txtValue, aa: true, drop: -1,
-		nsNames: []string{nsName, nsName2}, a: []string{"127.0.0.1"}, aaaa: []string{"::1"},
+		nsNames: []string{nsName, nsName2}, a: []string{"127.0.0.1", "127.0.0.1"}, aaaa: []string{"::1"},
 	}
 	v6 := &fakeZone{value: txtValue, aa: true}
 	addr := startDualStackServers(t, v4, v6)
@@ -484,8 +488,8 @@ func TestRetryGoesToTheOtherAddressFamily(t *testing.T) {
 // without IPv4, is skipped and does not use up the retry: the IPv6 address
 // still gets its second query.
 func TestUnreachableAddressDoesNotUseUpTheRetry(t *testing.T) {
-	t.Parallel()
-
+	// Not parallel: no other test may open a server while this one counts on a
+	// port of 127.0.0.1 being unused.
 	recursive := &fakeZone{nsNames: []string{nsName}, a: []string{"127.0.0.1"}, aaaa: []string{"::1"}}
 	addr := startServer(t, recursive.ServeDNS)
 
@@ -503,5 +507,49 @@ func TestUnreachableAddressDoesNotUseUpTheRetry(t *testing.T) {
 	}
 	if got := v6.authoritativeQueries(); got != 2 {
 		t.Fatalf("queries to the IPv6 address = %d, want the query and one retry", got)
+	}
+}
+
+// A check retries once, not once per nameserver: the second nameserver that
+// leaves a query unanswered fails the check as it did before the retry
+// existed, so the retry adds one timeout to a check at most.
+func TestOnlyOneQueryOfACheckIsRetried(t *testing.T) {
+	t.Parallel()
+
+	z := &fakeZone{
+		value: txtValue, aa: true, dropNth: []int{1, 3},
+		nsNames: []string{nsName, nsName2}, a: []string{"127.0.0.1"},
+	}
+	addr := startServer(t, z.ServeDNS)
+
+	opts := authoritativeOptions(addr)
+	opts.QueryTimeout = shortTimeout
+
+	ready, detail := propagated(t, opts)
+	if ready {
+		t.Fatalf("Ready = true, detail = %q", detail)
+	}
+	if !strings.Contains(detail, "DNS call to "+strings.TrimSuffix(nsName2, ".")+":") || !strings.Contains(detail, "timeout") {
+		t.Fatalf("detail = %q, want the timeout of the DNS call to %s", detail, nsName2)
+	}
+	if got := z.authoritativeQueries(); got != 3 {
+		t.Fatalf("authoritative queries = %d, want 3: one retried and one not", got)
+	}
+}
+
+// Every nameserver that answered without the flag is named.
+func TestHintNamesEveryNameserverWithoutAA(t *testing.T) {
+	z := &fakeZone{value: txtValue, nsNames: []string{nsName, nsName2}, a: []string{"127.0.0.1"}}
+	addr := startServer(t, z.ServeDNS)
+
+	ready, detail := propagated(t, authoritativeOptions(addr))
+	if !ready {
+		t.Fatalf("Ready = false, detail = %q", detail)
+	}
+
+	_, port, _ := net.SplitHostPort(addr)
+	want := "(ns1.nameservers.invalid:" + port + ", ns2.nameservers.invalid:" + port + " " + aaHint + ")"
+	if !strings.HasSuffix(detail, want) {
+		t.Fatalf("detail = %q, want it to end with %q", detail, want)
 	}
 }

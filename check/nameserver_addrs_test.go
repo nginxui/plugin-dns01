@@ -314,3 +314,34 @@ func TestNameserverAddrsReportsANameWithoutAddress(t *testing.T) {
 		}
 	}
 }
+
+// A recursive nameserver that leaves the AAAA lookup unanswered is waited for
+// once in a check, not once for every nameserver of the zone.
+func TestNameserverAddrsWaitsForAAAAOnlyOnce(t *testing.T) {
+	t.Parallel()
+
+	answer := addressHandler([]string{"192.0.2.1"}, nil)
+	aaaa := new(atomic.Int32)
+	addr, _ := startRecursive(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		if req.Question[0].Qtype == dns.TypeAAAA {
+			aaaa.Add(1)
+			return
+		}
+		answer(w, req)
+	})
+
+	c := testClient(addr)
+
+	for range 2 {
+		addrs, err := c.nameserverAddrs(t.Context(), testNameserver)
+		if err != nil {
+			t.Fatalf("nameserverAddrs: %v", err)
+		}
+		if got, want := addrStrings(addrs), []string{"192.0.2.1"}; !slices.Equal(got, want) {
+			t.Fatalf("addresses = %v, want %v", got, want)
+		}
+	}
+	if got := aaaa.Load(); got != 1 {
+		t.Fatalf("AAAA lookups = %d, want 1", got)
+	}
+}
