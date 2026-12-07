@@ -49,7 +49,7 @@ own.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `recursive_nameservers` | list | empty | `host:port` entries used for the propagation check and the zone lookup. An entry without a port gets `:53`. Empty means the system resolvers from `/etc/resolv.conf`, falling back to `1.1.1.1` and `1.0.0.1`. Set public resolvers when the system resolver serves an internal (split-horizon) zone for the domain: the providers take the zone name from the SOA record the resolver returns, and the DNS vendor does not know the internal zone. When set, the propagation check also resolves the names of the zone's authoritative nameservers through them; the system resolver is asked only when they return no address. A comma separated string from older hosts is still accepted. |
+| `recursive_nameservers` | list | empty | `host:port` entries used for the propagation check and the zone lookup. An entry without a port gets `:53`. Empty means the system resolvers from `/etc/resolv.conf`, falling back to `1.1.1.1` and `1.0.0.1`. Set public resolvers when the system resolver serves an internal (split-horizon) zone for the domain: the providers take the zone name from the SOA record the resolver returns, and the DNS vendor does not know the internal zone. When set, the propagation check also resolves the names of the zone's authoritative nameservers through them; the system resolver is asked when they do not answer, return no address, or return none that can be reached. A comma separated string from older hosts is still accepted. |
 | `default_propagation_timeout_seconds` | number | 120 | Applied to providers that do not report a propagation timeout of their own. Providers that do report one always win. lego's own default is 60 seconds. |
 
 Per-certificate options travel with the request rather than the settings:
@@ -109,7 +109,9 @@ To reach the authoritative nameservers the check resolves their names through
 resolver otherwise. It queries their IPv4 addresses first. The first query of
 a check that times out is sent once more, to an address of the other family
 when the nameserver has one that can be reached, otherwise to another or the
-same address.
+same address; when IPv6 answered where IPv4 timed out, the rest of that check
+asks over IPv6 first. An answer that arrives is final, so a working IPv6 route
+does not get the check around an interception of IPv4 only.
 `recursive_nameservers` does not get around a redirect of port 53, which
 catches the queries to those resolvers as well.
 

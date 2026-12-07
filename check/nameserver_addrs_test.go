@@ -123,7 +123,7 @@ func TestNameserverAddrsWithoutRecursiveNameserversAsksTheSystemResolver(t *test
 	system := &systemResolver{ips: parseIPs("2001:db8::1", "192.0.2.1", "2001:db8::2", "::ffff:192.0.2.2")}
 	c.lookupIP = system.lookup
 
-	addrs, err := c.nameserverAddrs(t.Context(), testNameserver)
+	addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
 	if err != nil {
 		t.Fatalf("nameserverAddrs: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestNameserverAddrsAsksTheConfiguredRecursiveNameservers(t *testing.T) {
 	system := &systemResolver{ips: parseIPs("198.18.0.1")}
 	c.lookupIP = system.lookup
 
-	addrs, err := c.nameserverAddrs(t.Context(), testNameserver)
+	addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
 	if err != nil {
 		t.Fatalf("nameserverAddrs: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestNameserverAddrsPutsIPv6FirstAfterIPv4TimedOut(t *testing.T) {
 	c := testClient(addr)
 	c.ipv6First = true
 
-	addrs, err := c.nameserverAddrs(t.Context(), testNameserver)
+	addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
 	if err != nil {
 		t.Fatalf("nameserverAddrs: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestNameserverAddrsFallsBackToTheSystemResolver(t *testing.T) {
 			system := &systemResolver{ips: parseIPs("192.0.2.7")}
 			c.lookupIP = system.lookup
 
-			addrs, err := c.nameserverAddrs(t.Context(), testNameserver)
+			addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
 			if err != nil {
 				t.Fatalf("nameserverAddrs: %v", err)
 			}
@@ -218,7 +218,7 @@ func TestNameserverAddrsAsksOnlyOneRecursiveNameserverForAAAA(t *testing.T) {
 
 	c := testClient(first, second)
 
-	addrs, err := c.nameserverAddrs(t.Context(), testNameserver)
+	addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
 	if err != nil {
 		t.Fatalf("nameserverAddrs: %v", err)
 	}
@@ -249,7 +249,7 @@ func TestNameserverAddrsGoesOnToTheNextRecursiveNameserver(t *testing.T) {
 
 			c := testClient(first, second)
 
-			addrs, err := c.nameserverAddrs(t.Context(), testNameserver)
+			addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
 			if err != nil {
 				t.Fatalf("nameserverAddrs: %v", err)
 			}
@@ -267,7 +267,7 @@ func TestNameserverAddrsFindsAnIPv6OnlyNameserver(t *testing.T) {
 
 	c := testClient(first, second)
 
-	addrs, err := c.nameserverAddrs(t.Context(), testNameserver)
+	addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
 	if err != nil {
 		t.Fatalf("nameserverAddrs: %v", err)
 	}
@@ -285,7 +285,7 @@ func TestNameserverAddrsKeepsAnIPLiteral(t *testing.T) {
 		system := &systemResolver{}
 		c.lookupIP = system.lookup
 
-		addrs, err := c.nameserverAddrs(t.Context(), literal+".")
+		addrs, _, err := c.nameserverAddrs(t.Context(), literal+".")
 		if err != nil {
 			t.Fatalf("nameserverAddrs(%s): %v", literal, err)
 		}
@@ -305,7 +305,7 @@ func TestNameserverAddrsReportsANameWithoutAddress(t *testing.T) {
 		c := testClient()
 		c.lookupIP = system.lookup
 
-		addrs, err := c.nameserverAddrs(t.Context(), testNameserver)
+		addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
 		if err == nil {
 			t.Fatalf("addresses = %v, want an error", addrs)
 		}
@@ -333,7 +333,7 @@ func TestNameserverAddrsWaitsForAAAAOnlyOnce(t *testing.T) {
 	c := testClient(addr)
 
 	for range 2 {
-		addrs, err := c.nameserverAddrs(t.Context(), testNameserver)
+		addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
 		if err != nil {
 			t.Fatalf("nameserverAddrs: %v", err)
 		}
@@ -360,7 +360,7 @@ func TestNameserverAddrsWaitsForASilentRecursiveNameserverOnlyOnce(t *testing.T)
 	c.lookupIP = system.lookup
 
 	for _, name := range []string{testNameserver, "ns2.nameservers.invalid."} {
-		addrs, err := c.nameserverAddrs(t.Context(), name)
+		addrs, _, err := c.nameserverAddrs(t.Context(), name)
 		if err != nil {
 			t.Fatalf("nameserverAddrs(%s): %v", name, err)
 		}
@@ -384,11 +384,118 @@ func TestNameserverAddrsWaitsForASilentRecursiveNameserverOnlyOnce(t *testing.T)
 // DNS query here: localhost comes from the hosts file. Its IPv4 address comes
 // first whatever order the resolver gives.
 func TestNameserverAddrsThroughTheSystemResolver(t *testing.T) {
-	addrs, err := testClient().nameserverAddrs(t.Context(), "localhost.")
+	addrs, _, err := testClient().nameserverAddrs(t.Context(), "localhost.")
 	if err != nil {
 		t.Skipf("the system resolver does not know localhost: %v", err)
 	}
-	if got := addrStrings(addrs); got[0] != "127.0.0.1" {
+	got := addrStrings(addrs)
+	if !slices.Contains(got, "127.0.0.1") {
+		t.Skipf("localhost has no IPv4 address here: %v", got)
+	}
+	if got[0] != "127.0.0.1" {
 		t.Fatalf("addresses = %v, want 127.0.0.1 first", got)
+	}
+}
+
+// A recursive nameserver that fails a lookup right away, like one whose port
+// is closed, costs no time and does not end the lookups: the next one is
+// asked, for this name and for the later ones.
+func TestNameserverAddrsGoesOnAfterARecursiveNameserverThatCannotBeReached(t *testing.T) {
+	// A port nothing listens on: the socket is closed again before the lookup.
+	closed, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	first := closed.LocalAddr().String()
+	_ = closed.Close()
+
+	second, queries := startRecursive(t, addressHandler([]string{"192.0.2.2"}, nil))
+
+	c := testClient(first, second)
+	system := &systemResolver{ips: parseIPs("198.18.0.1")}
+	c.lookupIP = system.lookup
+
+	for range 2 {
+		addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
+		if err != nil {
+			t.Fatalf("nameserverAddrs: %v", err)
+		}
+		if got, want := addrStrings(addrs), []string{"192.0.2.2"}; !slices.Equal(got, want) {
+			t.Fatalf("addresses = %v, want %v", got, want)
+		}
+	}
+	if got := queries.Load(); got != 4 {
+		t.Fatalf("second recursive nameserver got %d queries, want an A and an AAAA lookup for each name", got)
+	}
+	if len(system.asked) != 0 {
+		t.Fatalf("system resolver was asked %v, want nothing", system.asked)
+	}
+}
+
+// The recursive nameservers can return addresses this host cannot reach where
+// the system resolver knows one it can: behind NAT64 a plain resolver gives
+// the A record of an IPv4-only nameserver, and only the system resolver the
+// address that leads there. The check passed on the system resolver's address
+// before, so it is asked when none of the others can be reached.
+func TestQueryAuthoritativeAsksTheSystemResolverWhenNoAddressCanBeReached(t *testing.T) {
+	// The nameserver answers on ::1 only. Nothing listens on the same port of
+	// 127.0.0.1, the address the recursive nameserver gives.
+	var (
+		pc   net.PacketConn
+		port string
+	)
+	for range 20 {
+		conn, err := net.ListenPacket("udp", "[::1]:0")
+		if err != nil {
+			t.Skipf("no IPv6 loopback address: %v", err)
+		}
+		_, port, _ = net.SplitHostPort(conn.LocalAddr().String())
+
+		probe, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", port))
+		if err != nil {
+			_ = conn.Close()
+			continue
+		}
+		_ = probe.Close()
+		pc = conn
+		break
+	}
+	if pc == nil {
+		t.Fatal("found no port of ::1 that is unused on 127.0.0.1")
+	}
+
+	const fqdn = "_acme-challenge.example.com."
+	authoritative := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(req)
+		m.Authoritative = true
+		m.Answer = append(m.Answer, &dns.TXT{
+			Hdr: dns.RR_Header{Name: fqdn, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60},
+			Txt: []string{"v"},
+		})
+		_ = w.WriteMsg(m)
+	})}
+	go func() { _ = authoritative.ActivateAndServe() }()
+	t.Cleanup(func() { _ = authoritative.Shutdown() })
+
+	recursive, _ := startRecursive(t, addressHandler([]string{"127.0.0.1"}, nil))
+
+	c := testClient(recursive)
+	c.nsPort = port
+	system := &systemResolver{ips: parseIPs("127.0.0.1", "::1")}
+	c.lookupIP = system.lookup
+
+	r, err := c.queryAuthoritative(t.Context(), fqdn, testNameserver)
+	if err != nil {
+		t.Fatalf("queryAuthoritative: %v", err)
+	}
+	if !containsTXT(r, "v") {
+		t.Fatalf("answer = %v, want the TXT record", r)
+	}
+	if want := []string{"ip ns1.nameservers.invalid"}; !slices.Equal(system.asked, want) {
+		t.Fatalf("system resolver was asked %v, want %v", system.asked, want)
+	}
+	if c.retried {
+		t.Fatal("the retry was used up although nothing timed out")
 	}
 }
