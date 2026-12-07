@@ -286,6 +286,12 @@ func TestFailedAnswerCarriesTheHintOnlyWithoutAA(t *testing.T) {
 			reason: "returned NXDOMAIN",
 			hint:   true,
 		},
+		// A nameserver that refuses the query sets no flag, intercepted or not.
+		{
+			name:   "REFUSED without AA",
+			zone:   &fakeZone{rcode: dns.RcodeRefused},
+			reason: "returned REFUSED",
+		},
 		{
 			name:   "another value with AA",
 			zone:   &fakeZone{value: "some-other-value", aa: true},

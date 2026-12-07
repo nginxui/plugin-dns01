@@ -74,8 +74,10 @@ published, so the check keeps failing although the record is there.
 The plugin cannot see the interception, but it can see one sign of it. An
 authoritative nameserver sets the AA flag on what it answers from its own zone,
 and a resolver that took over the query does not. When an answer to an
-authoritative query lacks the flag, the detail of the check says so. While the
-record is not visible, NGINX UI writes that detail to the issuance log:
+authoritative query lacks the flag, the detail of the check says so (a query
+that was refused or failed is left out: such an answer never carries the
+flag). While the record is not visible, NGINX UI writes that detail to the
+issuance log:
 
 ```text
 authoritative nameservers: NS ns1.example.com:53 did not return the expected TXT record for _acme-challenge.example.com. (ns1.example.com:53 answered without AA; a forwarding resolver may have intercepted the query)
@@ -105,8 +107,9 @@ What to do, best first:
 To reach the authoritative nameservers the check resolves their names through
 `recursive_nameservers` when the setting is filled, and through the system
 resolver otherwise. It queries their IPv4 addresses first. The first query of
-a check that times out is sent once more, to an IPv6 address of the nameserver
-when it has one, otherwise to another or the same IPv4 address.
+a check that times out is sent once more, to an address of the other family
+when the nameserver has one that can be reached, otherwise to another or the
+same address.
 `recursive_nameservers` does not get around a redirect of port 53, which
 catches the queries to those resolvers as well.
 

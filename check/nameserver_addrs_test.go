@@ -345,3 +345,50 @@ func TestNameserverAddrsWaitsForAAAAOnlyOnce(t *testing.T) {
 		t.Fatalf("AAAA lookups = %d, want 1", got)
 	}
 }
+
+// A recursive nameserver that does not answer is waited for once in a check:
+// the name it was asked for and the names after it go to the system resolver.
+// One that answers without records is not waited for at all.
+func TestNameserverAddrsWaitsForASilentRecursiveNameserverOnlyOnce(t *testing.T) {
+	t.Parallel()
+
+	first, firstQueries := startRecursive(t, addressHandler(nil, nil))
+	second, secondQueries := startRecursive(t, func(dns.ResponseWriter, *dns.Msg) {})
+
+	c := testClient(first, second)
+	system := &systemResolver{ips: parseIPs("192.0.2.7")}
+	c.lookupIP = system.lookup
+
+	for _, name := range []string{testNameserver, "ns2.nameservers.invalid."} {
+		addrs, err := c.nameserverAddrs(t.Context(), name)
+		if err != nil {
+			t.Fatalf("nameserverAddrs(%s): %v", name, err)
+		}
+		if got, want := addrStrings(addrs), []string{"192.0.2.7"}; !slices.Equal(got, want) {
+			t.Fatalf("addresses of %s = %v, want %v", name, got, want)
+		}
+	}
+
+	if got := secondQueries.Load(); got != 1 {
+		t.Fatalf("silent recursive nameserver got %d queries, want 1", got)
+	}
+	if got := firstQueries.Load(); got != 1 {
+		t.Fatalf("first recursive nameserver got %d queries, want 1", got)
+	}
+	if want := []string{"ip ns1.nameservers.invalid", "ip ns2.nameservers.invalid"}; !slices.Equal(system.asked, want) {
+		t.Fatalf("system resolver was asked %v, want %v", system.asked, want)
+	}
+}
+
+// The system resolver the client is built with resolves a name without any
+// DNS query here: localhost comes from the hosts file. Its IPv4 address comes
+// first whatever order the resolver gives.
+func TestNameserverAddrsThroughTheSystemResolver(t *testing.T) {
+	addrs, err := testClient().nameserverAddrs(t.Context(), "localhost.")
+	if err != nil {
+		t.Skipf("the system resolver does not know localhost: %v", err)
+	}
+	if got := addrStrings(addrs); got[0] != "127.0.0.1" {
+		t.Fatalf("addresses = %v, want 127.0.0.1 first", got)
+	}
+}

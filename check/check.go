@@ -176,10 +176,12 @@ type client struct {
 	// of the same nameserver timed out, so that the remaining nameservers of
 	// this check are asked over IPv6 first. It lasts for this check only.
 	ipv6First bool
-	// noAAAA is set once a recursive nameserver left an AAAA lookup
-	// unanswered, so that the lookup is not waited for again for every other
-	// nameserver of the zone.
-	noAAAA bool
+	// noLookups and noAAAA are set once a recursive nameserver left an
+	// address lookup, or an AAAA lookup, unanswered. The other nameservers of
+	// the zone then go without it, so that a recursive nameserver that is down
+	// is waited for once in a check and not once for every one of them.
+	noLookups bool
+	noAAAA    bool
 }
 
 func newClient(opts Options) *client {
@@ -390,7 +392,9 @@ func (c *client) checkNameservers(ctx context.Context, fqdn string, nameservers 
 		if r == nil {
 			return notAuthoritative, fmt.Errorf("NS %s returned no answer for %s", target, fqdn)
 		}
-		if authoritative && !r.Authoritative {
+		// Only these two answers tell something: a nameserver that refuses or
+		// fails the query does not set the flag either.
+		if authoritative && !r.Authoritative && (r.Rcode == dns.RcodeSuccess || r.Rcode == dns.RcodeNameError) {
 			notAuthoritative = append(notAuthoritative, target)
 		}
 		if r.Rcode != dns.RcodeSuccess {
@@ -414,8 +418,8 @@ func (c *client) checkNameservers(ctx context.Context, fqdn string, nameservers 
 // of the other family when the nameserver has one that can be reached, since
 // a family that is routed but leads nowhere fails for every address of it,
 // then to another address of the same family, then to the same address. Any
-// other timeout fails the query as it did before, so the retry adds one
-// timeout to a check at most.
+// other timeout fails the query as it did before, so the authoritative
+// nameservers cost a check two timeouts at most, against one before.
 func (c *client) queryAuthoritative(ctx context.Context, fqdn, ns string) (*dns.Msg, error) {
 	target := net.JoinHostPort(strings.TrimSuffix(ns, "."), c.nsPort)
 
@@ -544,31 +548,51 @@ func (c *client) nameserverAddrs(ctx context.Context, ns string) ([]netip.Addr, 
 
 // lookupOnRecursive asks the recursive nameservers for the A and AAAA records
 // of a nameserver name. Like query, it takes the first nameserver that returns
-// records. The AAAA lookup then goes to the nameserver that had the A records
-// and to no other: most nameserver names have no AAAA record, and that must not
-// send the lookup on to every other recursive nameserver, one of which may be
-// down and cost a timeout for each nameserver of the zone. For the same reason
-// a nameserver that has IPv4 addresses goes without its AAAA lookup once such
-// a lookup got no answer in this check.
+// records, and the AAAA lookup goes to the nameserver that had the A records
+// and to no other, since most nameserver names have no AAAA record.
+//
+// A recursive nameserver that does not answer ends the lookups on them for
+// this check: the name, and every later one, is left to the system resolver,
+// which resolved them all before. An unanswered AAAA lookup ends the AAAA
+// lookups only. The lookups so cost a check one timeout of each kind at most,
+// however many nameservers the zone has.
 func (c *client) lookupOnRecursive(ctx context.Context, name string) []netip.Addr {
 	for _, ns := range c.recursive {
-		addrs, _ := c.lookupAddrs(ctx, name, dns.TypeA, ns)
+		if c.noLookups {
+			return nil
+		}
+
+		addrs, err := c.lookupAddrs(ctx, name, dns.TypeA, ns)
+		if err != nil {
+			c.noLookups = true
+			return nil
+		}
 		if len(addrs) == 0 {
 			continue
 		}
-		if c.noAAAA {
-			return addrs
-		}
 
-		v6, err := c.lookupAddrs(ctx, name, dns.TypeAAAA, ns)
-		if err != nil {
-			c.noAAAA = true
+		if !c.noAAAA {
+			v6, err := c.lookupAddrs(ctx, name, dns.TypeAAAA, ns)
+			if err != nil {
+				c.noAAAA = true
+			}
+			addrs = append(addrs, v6...)
 		}
-		return append(addrs, v6...)
+		return addrs
 	}
 
+	// No A record: the nameserver may have IPv6 addresses only.
 	for _, ns := range c.recursive {
-		if addrs, _ := c.lookupAddrs(ctx, name, dns.TypeAAAA, ns); len(addrs) > 0 {
+		if c.noLookups || c.noAAAA {
+			return nil
+		}
+
+		addrs, err := c.lookupAddrs(ctx, name, dns.TypeAAAA, ns)
+		if err != nil {
+			c.noAAAA = true
+			return nil
+		}
+		if len(addrs) > 0 {
 			return addrs
 		}
 	}
