@@ -116,11 +116,13 @@ The first query of a check that gets no answer within the query timeout of 10
 seconds is sent once more, to an address of the other family when the
 nameserver has one that can be reached, otherwise to another or the same
 address. When the other family answered, the rest of that check asks over it
-first. A host whose IPv6 or IPv4 is routed but leads nowhere so passes each
-check 10 seconds late instead of failing it. A second query that gets no
-answer fails the check until NGINX UI asks again. The check takes these extra
-steps, the lookups on `recursive_nameservers` and the retry, in its first 20
-seconds only.
+first. A host on which the family asked first is routed but leads nowhere so
+passes each check 10 seconds late instead of failing it. A second query that
+gets no answer fails the check until NGINX UI asks again. The check takes
+these extra steps, the lookups on `recursive_nameservers` and the retry, in
+its first 20 seconds only, and once one of them waited for an answer that did
+not come, it ends 25 seconds after it started at the latest, within the 30
+seconds NGINX UI gives one check.
 
 An answer that arrives is final, whichever address it came from: the check
 does not ask another address to get around an answer.

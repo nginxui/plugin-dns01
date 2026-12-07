@@ -174,6 +174,9 @@ type client struct {
 	// 30 seconds, and a check that runs longer loses its result and its
 	// detail. See extraContext.
 	extraUntil time.Time
+	// lateUntil is when the check ends at the latest once one of those steps
+	// waited for a timeout. See lateContext.
+	lateUntil time.Time
 	// retried is set once a query to an authoritative nameserver that timed
 	// out was sent again. A check retries once, not once per nameserver.
 	retried bool
@@ -232,6 +235,14 @@ func (f family) first(a, b netip.Addr) int {
 // for one query that times out and its retry.
 const extraWindow = 2
 
+// lateWindow is the time, counted from the start of a check, by which a check
+// in which one of the extra steps waited for a timeout ends. With the default
+// query timeout it is 25 seconds, which leaves the host's 30 seconds for one
+// call some room.
+func lateWindow(timeout time.Duration) time.Duration {
+	return extraWindow*timeout + timeout/2
+}
+
 func newClient(opts Options) *client {
 	timeout := opts.QueryTimeout
 	if timeout <= 0 {
@@ -249,6 +260,8 @@ func newClient(opts Options) *client {
 		recursive = systemNameservers()
 	}
 
+	start := time.Now()
+
 	legoOpts := dns01.NewOptions()
 	legoOpts.RecursiveNameservers = recursive
 	legoOpts.Timeout = timeout
@@ -263,7 +276,8 @@ func newClient(opts Options) *client {
 		tcp:                 &dns.Client{Net: "tcp", Timeout: timeout},
 		zone:                dns01.NewClient(legoOpts),
 		lookupIP:            net.DefaultResolver.LookupIP,
-		extraUntil:          time.Now().Add(extraWindow * timeout),
+		extraUntil:          start.Add(extraWindow * timeout),
+		lateUntil:           start.Add(lateWindow(timeout)),
 	}
 }
 
@@ -280,6 +294,22 @@ func (c *client) extraContext(ctx context.Context) (extra context.Context, cance
 	}
 	extra, cancel = context.WithDeadline(ctx, c.extraUntil)
 	return extra, cancel, true
+}
+
+// lateContext bounds the rest of a check once the retry was taken or a lookup
+// on the configured recursive nameservers timed out: what follows has to be
+// over by lateUntil. Without it a check that waited for the retry could wait
+// for one more timeout, on the next nameserver, and run past the 30 seconds
+// the host gives it, which loses the detail of that poll. A check that never
+// waited for an extra step is not bounded here, so it runs as long as it did
+// before. With the default settings the retry is only taken where the query
+// that failed the check before timed out, so there this cuts short only checks
+// that used to fail.
+func (c *client) lateContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if !c.retried && !c.noLookups && !c.noAAAA {
+		return ctx, func() {}
+	}
+	return context.WithDeadline(ctx, c.lateUntil)
 }
 
 // normalizeNameservers makes sure every entry carries a port.
@@ -489,8 +519,8 @@ func (c *client) checkNameservers(ctx context.Context, fqdn string, nameservers 
 // then to another address of the same family, then to the same address. An
 // answer to the retry is as final as one to a first query. Any other timeout
 // fails the query as it did before, so the queries to the authoritative
-// nameservers cost a check two timeouts at most, against one before, and the
-// retry is over by extraUntil.
+// nameservers cost a check two timeouts at most, against one before, the
+// retry is over by extraUntil and the rest of the check by lateUntil.
 func (c *client) queryAuthoritative(ctx context.Context, fqdn, ns string) (*dns.Msg, error) {
 	target := net.JoinHostPort(strings.TrimSuffix(ns, "."), c.nsPort)
 
@@ -498,6 +528,9 @@ func (c *client) queryAuthoritative(ctx context.Context, fqdn, ns string) (*dns.
 	if err != nil {
 		return nil, fmt.Errorf("DNS call to %s failed: %w", target, err)
 	}
+
+	ctx, cancel := c.lateContext(ctx)
+	defer cancel()
 
 	msg := newQuery(fqdn, dns.TypeTXT, false)
 
@@ -621,6 +654,9 @@ func (c *client) nameserverAddrs(ctx context.Context, ns string) (addrs []netip.
 // systemAddrs resolves a nameserver name through the system resolver, with the
 // lookup the dialer did when it was given the name.
 func (c *client) systemAddrs(ctx context.Context, ns string) ([]netip.Addr, error) {
+	ctx, cancelLate := c.lateContext(ctx)
+	defer cancelLate()
+
 	lookupCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 

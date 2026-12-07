@@ -628,11 +628,15 @@ func silent(dns.ResponseWriter, *dns.Msg) {}
 
 // systemClient is a client without configured recursive nameservers. Its
 // system resolver gives ips for every name, and the authoritative nameservers
-// are asked on port.
+// are asked on port. Its extra time does not run out while a test waits for
+// timeouts, so that no test depends on how fast the machine is; the tests of
+// the extra time set it themselves.
 func systemClient(port string, ips ...string) *client {
 	c := testClient()
 	c.nsPort = port
 	c.lookupIP = (&systemResolver{ips: parseIPs(ips...)}).lookup
+	c.extraUntil = time.Now().Add(time.Hour)
+	c.lateUntil = c.extraUntil.Add(time.Hour)
 	return c
 }
 
@@ -873,5 +877,93 @@ func TestNameserverAddrsAsksTheSystemResolverAfterTheExtraTime(t *testing.T) {
 	}
 	if got := queries.Load(); got != 0 {
 		t.Fatalf("recursive nameserver got %d queries, want 0", got)
+	}
+}
+
+// Once the retry was taken or a lookup on the recursive nameservers timed out,
+// the rest of the check has to be over by the late deadline, half a query
+// timeout after the extra time. A check that waited for none of them is not
+// bounded.
+func TestLateContextBoundsTheCheckOnlyAfterAnExtraWait(t *testing.T) {
+	c := testClient()
+	if got, want := c.lateUntil.Sub(c.extraUntil), 500*time.Millisecond; got != want {
+		t.Fatalf("late deadline is %v after the extra time, want %v", got, want)
+	}
+
+	ctx, cancel := c.lateContext(context.Background())
+	cancel()
+	if deadline, has := ctx.Deadline(); has {
+		t.Fatalf("deadline = %v without an extra wait, want none", deadline)
+	}
+
+	cases := []struct {
+		name string
+		set  func(*client)
+	}{
+		{name: "retry", set: func(c *client) { c.retried = true }},
+		{name: "address lookup timed out", set: func(c *client) { c.noLookups = true }},
+		{name: "AAAA lookup timed out", set: func(c *client) { c.noAAAA = true }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient()
+			tc.set(c)
+
+			ctx, cancel := c.lateContext(context.Background())
+			defer cancel()
+			if deadline, has := ctx.Deadline(); !has || !deadline.Equal(c.lateUntil) {
+				t.Fatalf("deadline = %v (%v), want the late deadline %v", deadline, has, c.lateUntil)
+			}
+		})
+	}
+}
+
+// After the retry a nameserver is not asked past the late deadline: the query
+// fails without being sent. Before any extra wait the deadline does not apply.
+func TestQueryAuthoritativeStopsAtTheLateDeadlineAfterTheRetry(t *testing.T) {
+	conns, port := listenOn(t, "127.0.0.1")
+	queries := serveUDP(t, conns[0], txtHandler("v"))
+
+	c := systemClient(port, "127.0.0.1")
+	c.lateUntil = time.Now()
+
+	r, err := c.queryAuthoritative(t.Context(), testChallenge, testNameserver)
+	if err != nil {
+		t.Fatalf("queryAuthoritative before any extra wait: %v", err)
+	}
+	if !containsTXT(r, "v") {
+		t.Fatalf("answer = %v, want the TXT record", r)
+	}
+
+	c.retried = true
+
+	_, err = c.queryAuthoritative(t.Context(), testChallenge, testNameserver)
+	if !isTimeout(err) {
+		t.Fatalf("err = %v, want a timeout after the late deadline", err)
+	}
+	if got := queries.Load(); got != 1 {
+		t.Fatalf("queries = %d, want 1: none after the late deadline", got)
+	}
+}
+
+// The system resolver is bounded by the late deadline too once a lookup on
+// the recursive nameservers timed out.
+func TestSystemAddrsEndsByTheLateDeadline(t *testing.T) {
+	c := testClient()
+	c.noLookups = true
+	c.lateUntil = time.Now().Add(100 * time.Millisecond)
+
+	var deadline time.Time
+	c.lookupIP = func(ctx context.Context, _, _ string) ([]net.IP, error) {
+		deadline, _ = ctx.Deadline()
+		return parseIPs("192.0.2.7"), nil
+	}
+
+	if _, err := c.systemAddrs(t.Context(), testNameserver); err != nil {
+		t.Fatalf("systemAddrs: %v", err)
+	}
+	if !deadline.Equal(c.lateUntil) {
+		t.Fatalf("lookup deadline = %v, want the late deadline %v", deadline, c.lateUntil)
 	}
 }
