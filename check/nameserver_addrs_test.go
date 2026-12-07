@@ -515,6 +515,9 @@ func TestNameserverAddrsGoesOnAfterARecursiveNameserverThatCannotBeReached(t *te
 // address that leads there. The check passed on the system resolver's address
 // before, so it is asked when none of the others can be reached.
 func TestQueryAuthoritativeAsksTheSystemResolverWhenNoAddressCanBeReached(t *testing.T) {
+	// Started first, so that it cannot take the port probed below.
+	recursive, _ := startRecursive(t, addressHandler([]string{"127.0.0.1"}, nil))
+
 	// The nameserver answers on ::1 only. Nothing listens on the same port of
 	// 127.0.0.1, the address the recursive nameserver gives.
 	var (
@@ -554,8 +557,6 @@ func TestQueryAuthoritativeAsksTheSystemResolverWhenNoAddressCanBeReached(t *tes
 	})}
 	go func() { _ = authoritative.ActivateAndServe() }()
 	t.Cleanup(func() { _ = authoritative.Shutdown() })
-
-	recursive, _ := startRecursive(t, addressHandler([]string{"127.0.0.1"}, nil))
 
 	c := testClient(recursive)
 	c.nsPort = port
@@ -1074,14 +1075,15 @@ func TestSourceAddrOfTheLoopbackAddress(t *testing.T) {
 // When no address from the recursive nameservers can be reached and the
 // system resolver fails too, the detail keeps both errors.
 func TestQueryAuthoritativeKeepsTheSystemResolversError(t *testing.T) {
+	// Started first, so that it cannot take the closed port below.
+	recursive, _ := startRecursive(t, addressHandler([]string{"127.0.0.1"}, nil))
+
 	closed, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen udp: %v", err)
 	}
 	_, port, _ := net.SplitHostPort(closed.LocalAddr().String())
 	_ = closed.Close()
-
-	recursive, _ := startRecursive(t, addressHandler([]string{"127.0.0.1"}, nil))
 
 	c := testClient(recursive)
 	c.nsPort = port
@@ -1093,5 +1095,74 @@ func TestQueryAuthoritativeKeepsTheSystemResolversError(t *testing.T) {
 	}
 	if msg := err.Error(); !strings.Contains(msg, "127.0.0.1:"+port) || !strings.Contains(msg, "system resolver: lookup failed") {
 		t.Fatalf("err = %v, want the error of 127.0.0.1:%s and of the system resolver", err, port)
+	}
+}
+
+// A reply that came back from the nameserver is final even when it cannot be
+// used: the next address is not asked to get around it, as main did not.
+func TestQueryAuthoritativeDoesNotGoOnAfterAReply(t *testing.T) {
+	cases := []struct {
+		name  string
+		serve func(t *testing.T, pc net.PacketConn)
+	}{
+		{
+			// Nothing listens for TCP on the port of 127.0.0.1: the TCP query
+			// that follows the truncated answer is refused.
+			name: "truncated answer, TCP refused",
+			serve: func(t *testing.T, pc net.PacketConn) {
+				serveUDP(t, pc, func(w dns.ResponseWriter, req *dns.Msg) {
+					m := new(dns.Msg)
+					m.SetReply(req)
+					m.Authoritative = true
+					m.Truncated = true
+					_ = w.WriteMsg(m)
+				})
+			},
+		},
+		{
+			name: "reply too short to parse",
+			serve: func(t *testing.T, pc net.PacketConn) {
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					buf := make([]byte, 512)
+					for {
+						_, from, err := pc.ReadFrom(buf)
+						if err != nil {
+							return
+						}
+						_, _ = pc.WriteTo([]byte{buf[0], buf[1]}, from)
+					}
+				}()
+				t.Cleanup(func() {
+					_ = pc.Close()
+					<-done
+				})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conns, port := listenOn(t, "127.0.0.1", "::1")
+			tc.serve(t, conns[0])
+			v6 := serveUDP(t, conns[1], txtHandler("v"))
+
+			c := systemClient(port, "127.0.0.1", "::1")
+
+			r, err := c.queryAuthoritative(t.Context(), testChallenge, testNameserver)
+			if err == nil {
+				t.Fatalf("answer = %v, want the error of 127.0.0.1", r)
+			}
+			if !strings.Contains(err.Error(), "DNS call to ns1.nameservers.invalid:"+port+" failed") {
+				t.Fatalf("err = %v, want it to name the nameserver", err)
+			}
+			if got := v6.Load(); got != 0 {
+				t.Fatalf("queries to ::1 = %d, want 0 after the reply of 127.0.0.1", got)
+			}
+			if c.retried {
+				t.Fatal("the retry was used without a timeout")
+			}
+		})
 	}
 }

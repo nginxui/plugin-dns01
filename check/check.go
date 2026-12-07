@@ -363,11 +363,17 @@ func newQuery(fqdn string, rtype uint16, recursive bool) *dns.Msg {
 	return msg
 }
 
-// send sends one query, retrying over TCP when the answer is truncated.
+// send sends one query, retrying over TCP when the answer is truncated. When
+// the TCP query fails, the truncated answer comes back with its error, so
+// that the caller can tell that the nameserver did answer.
 func (c *client) send(ctx context.Context, msg *dns.Msg, ns string) (*dns.Msg, error) {
 	r, _, err := c.udp.ExchangeContext(ctx, msg, ns)
 	if r != nil && r.Truncated {
-		r, _, err = c.tcp.ExchangeContext(ctx, msg, ns)
+		full, _, tcpErr := c.tcp.ExchangeContext(ctx, msg, ns)
+		if tcpErr != nil {
+			return r, tcpErr
+		}
+		return full, nil
 	}
 	return r, err
 }
@@ -523,8 +529,11 @@ func (c *client) checkNameservers(ctx context.Context, fqdn string, nameservers 
 // fqdn. The nameserver is reached by address, in the order nameserverAddrs
 // gives, so the first query goes where the dialer sent the only one when it
 // was handed the name. An address that cannot be reached at all, such as an
-// IPv6 address on a host without an IPv6 route, costs no time and the next one
-// is asked. When the recursive nameservers gave the addresses and none of them
+// IPv6 address on a host without an IPv6 route, or that rejects the query with
+// a port unreachable error, costs no time and the next one is asked. Anything
+// that came back from the nameserver is final, an answer or a reply that
+// cannot be used: a truncated answer whose TCP query fails, or one that cannot
+// be parsed, fails the query as it did before. When the recursive nameservers gave the addresses and none of them
 // can be reached, the system resolver, which resolved the name before, is
 // asked for others: on a host behind NAT64 only its answer leads to an
 // IPv4-only nameserver.
@@ -578,11 +587,14 @@ func (c *client) queryAuthoritative(ctx context.Context, fqdn, ns string) (*dns.
 			}
 			lastErr = err
 
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || r != nil {
 				return failed()
 			}
 			if !isTimeout(err) {
-				continue
+				if unreachable(err) {
+					continue
+				}
+				return failed()
 			}
 			if c.retried {
 				return failed()
@@ -627,6 +639,15 @@ func (c *client) queryAuthoritative(ctx context.Context, fqdn, ns string) (*dns.
 	}
 
 	return failed()
+}
+
+// unreachable tells an address the query could not be sent to, or that
+// rejected it with an ICMP error, from a reply that could not be read: the
+// former are errors of the socket, the latter of miekg/dns (a short or
+// malformed message, a mismatched ID).
+func unreachable(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
 }
 
 // isTimeout tells a query that got no answer in time from one that failed
@@ -771,15 +792,17 @@ func (c *client) lookupOnRecursive(ctx context.Context, name string) []netip.Add
 	return nil
 }
 
-// systemOrder joins the IPv6 and the IPv4 addresses of a name in the order
-// the system resolver gives on this host, so that the first query goes to the
-// family it went to when the system resolver resolved the name. Go's resolver
-// and getaddrinfo sort by RFC 6724, whose default policy puts a global IPv6
-// address first when the host reaches it from an IPv6 address of the same
-// scope and label, and IPv4 first when the source is a unique local (ULA),
-// link-local, 6to4 or Teredo address. Those are the cases where the order
-// decides anything: a family without a route fails right away and the next
-// address is asked at no cost.
+// systemOrder joins the IPv6 and the IPv4 addresses of a name in about the
+// order the system resolver gives on this host, so that the first query goes
+// to the family it went to when the system resolver resolved the name. Go's
+// own resolver, which the static Linux build uses, sorts by RFC 6724, whose
+// default policy puts a global IPv6 address first when the host reaches it
+// from an IPv6 address of the same scope and label, and IPv4 first when the
+// source is a unique local (ULA), link-local, 6to4 or Teredo address. Only the
+// first IPv6 address is looked at, and a resolver configured otherwise (glibc's
+// gai.conf, macOS) can differ. These are the cases where the order decides
+// anything: a family without a route fails right away and the next address is
+// asked at no cost.
 func (c *client) systemOrder(v6, v4 []netip.Addr) []netip.Addr {
 	if len(v6) == 0 || len(v4) == 0 {
 		return append(v6, v4...)

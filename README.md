@@ -75,8 +75,8 @@ The plugin cannot see the interception, but it can see one sign of it. An
 authoritative nameserver sets the AA flag on what it answers from its own zone,
 and a resolver that took over the query does not. When an answer to an
 authoritative query lacks the flag, the detail of the check says so (a query
-that was refused or failed is left out: such an answer never carries the
-flag). While the record is not visible, NGINX UI writes that detail to the
+that was refused or failed is left out: such an answer rarely carries the
+flag, so its absence says nothing there). While the record is not visible, NGINX UI writes that detail to the
 issuance log:
 
 ```text
@@ -112,24 +112,29 @@ IPv6 first. Addresses that came from `recursive_nameservers` are put in the
 order the system resolver would give (RFC 6724): IPv6 first when the host
 reaches them from a global IPv6 address, IPv4 first when its IPv6 address is a
 unique local (ULA), link-local, 6to4 or Teredo one. An address the host has no
-route to costs no time: the next one is asked.
+route to, or whose port is unreachable, costs no time: the next one is asked.
 
 The first query of a check that gets no answer within the query timeout of 10
 seconds is sent once more, to an address of the other family when the
 nameserver has one that can be reached, otherwise to another or the same
 address. When the other family answered, the rest of that check asks over it
-first. A host on which the family asked first is routed but leads nowhere so
-usually passes each check 10 seconds late instead of failing it; it still
-fails when a nameserver has addresses of that family only, or when slow
-resolvers leave the first timeout past the check's first 20 seconds. A second
-query that gets no answer fails the check until NGINX UI asks again. The check
-takes these extra steps, the lookups on `recursive_nameservers` and the retry,
-in its first 20 seconds only. Once the retry was taken, or those lookups timed
+first. A query that times out is retried this way; it is not handed to the
+system resolver. A host on which the family asked first is routed but leads
+nowhere so usually passes each check 10 seconds late instead of failing it; it
+still fails when a nameserver has addresses of that family only, when the
+retry was already used in that check, or when slow resolvers leave the first
+timeout at or shortly before the check's first 20 seconds. A second query that
+gets no answer fails the check until NGINX UI asks again. The check takes
+these extra steps, the lookups on `recursive_nameservers` and the retry, in
+its first 20 seconds only. Once the retry was taken, or those lookups timed
 out or took 10 seconds in all, the check ends 25 seconds after it started at
-the latest, within the 30 seconds NGINX UI gives one check.
+the latest, within the 30 seconds NGINX UI gives one check; lookups that took
+less add less than 10 seconds.
 
-An answer that arrives is final, whichever address it came from: the check
-does not ask another address to get around an answer.
+Whatever comes back from a nameserver is final, whichever address it came
+from: the check does not ask another address to get around an answer, nor
+around a reply it cannot use (a truncated answer whose TCP query fails, or one
+it cannot parse).
 `recursive_nameservers` does not get around a redirect of port 53, which
 catches the queries to those resolvers as well.
 
