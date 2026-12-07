@@ -49,7 +49,7 @@ own.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `recursive_nameservers` | list | empty | `host:port` entries used for the propagation check and the zone lookup. An entry without a port gets `:53`. Empty means the system resolvers from `/etc/resolv.conf`, falling back to `1.1.1.1` and `1.0.0.1`. Set public resolvers when the system resolver serves an internal (split-horizon) zone for the domain: the providers take the zone name from the SOA record the resolver returns, and the DNS vendor does not know the internal zone. A comma separated string from older hosts is still accepted. |
+| `recursive_nameservers` | list | empty | `host:port` entries used for the propagation check and the zone lookup. An entry without a port gets `:53`. Empty means the system resolvers from `/etc/resolv.conf`, falling back to `1.1.1.1` and `1.0.0.1`. Set public resolvers when the system resolver serves an internal (split-horizon) zone for the domain: the providers take the zone name from the SOA record the resolver returns, and the DNS vendor does not know the internal zone. When set, the propagation check also resolves the names of the zone's authoritative nameservers through them; the system resolver is asked only when they return no address. A comma separated string from older hosts is still accepted. |
 | `default_propagation_timeout_seconds` | number | 120 | Applied to providers that do not report a propagation timeout of their own. Providers that do report one always win. lego's own default is 60 seconds. |
 
 Per-certificate options travel with the request rather than the settings:
@@ -59,6 +59,55 @@ Per-certificate options travel with the request rather than the settings:
 | `disable_cname` | Do not follow the challenge record's CNAME. Also exported as `LEGO_DISABLE_CNAME_SUPPORT` for the duration of the call. |
 | `disable_authoritative_ns_propagation` | Skip the authoritative nameserver check. When the recursive check is off too, `dns01.check` reports itself unsupported and NGINX UI waits a fixed 60 seconds instead. |
 | `check_recursive_ns_propagation` | Also wait for the recursive nameservers. Off by default: the check stays on the authoritative nameservers, as NGINX UI did before the providers moved into this plugin, because local resolvers such as systemd-resolved often do not return a fresh TXT record in time. The older `disable_recursive_ns_propagation` option is no longer read. |
+
+## Troubleshooting
+
+### The record exists, but the check says it has not propagated
+
+This happens on a network that intercepts DNS: a proxy in fake-ip mode, or a
+router or internet provider that redirects port 53 to its own resolver (DNS
+hijacking). The propagation check asks the zone's authoritative nameservers
+directly. On such a network something else answers in their place, usually a
+forwarding resolver that still holds the answer from before the record was
+published, so the check keeps failing although the record is there.
+
+The plugin cannot see the interception, but it can see one sign of it. An
+authoritative nameserver sets the AA flag on what it answers from its own zone,
+and a resolver that took over the query does not. When an answer to an
+authoritative query lacks the flag, the detail of the check says so. While the
+record is not visible, NGINX UI writes that detail to the issuance log:
+
+```text
+authoritative nameservers: NS ns1.example.com:53 did not return the expected TXT record for _acme-challenge.example.com. (ns1.example.com:53 answered without AA; a forwarding resolver may have intercepted the query)
+```
+
+The note is a hint only. The check passes or fails on the record alone, with or
+without the flag: an intercepting resolver can return the right record too.
+
+What to do, best first:
+
+1. Let the DNS queries of the NGINX UI host (UDP and TCP port 53) reach the
+   internet untouched, by taking the host or that port out of the proxy or the
+   redirect. The check then works as intended.
+2. If the network cannot be changed, turn both nameserver checks off for the
+   certificate, because neither kind of answer can be trusted there:
+   * set `disable_authoritative_ns_propagation` (the switch "Check
+     authoritative servers" off). It skips the queries to the authoritative
+     nameservers.
+   * leave `check_recursive_ns_propagation` off (the switch "Check public
+     resolvers", off by default). When on, the check also waits for the
+     recursive nameservers, which answer through the same network.
+
+   With both off NGINX UI waits a fixed 60 seconds and then asks for
+   validation. The certificate authority looks the record up from its own
+   network, which the interception does not affect.
+
+To reach the authoritative nameservers the check resolves their names through
+`recursive_nameservers` when the setting is filled, and through the system
+resolver otherwise. It queries their IPv4 addresses first, and sends a query
+that timed out once more, to another address of the nameserver when it has one.
+`recursive_nameservers` does not get around a redirect of port 53, which
+catches the queries to those resolvers as well.
 
 ## Credential fields
 
@@ -98,7 +147,8 @@ linked (`CGO_ENABLED=0`) and built with `-trimpath -ldflags "-s -w"`. Each platf
   is the one lego's provider uses, or the one you configured through that
   provider's base URL variable.
 * **To your DNS resolvers and the zone's authoritative nameservers.** Plain
-  DNS queries for the challenge record's SOA, NS, CNAME and TXT records.
+  DNS queries for the challenge record's SOA, NS, CNAME and TXT records, and
+  for the addresses of the zone's nameservers.
 * **Nothing else.** The plugin contacts no telemetry endpoint, reports no
   usage, and its provider catalog is embedded in the binary, so listing the
   providers needs no network access at all.

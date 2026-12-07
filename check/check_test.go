@@ -2,7 +2,6 @@ package check_test
 
 import (
 	"net"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,17 +23,46 @@ const (
 func startServer(t *testing.T, handler dns.HandlerFunc) string {
 	t.Helper()
 
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	pc, ln, port, err := listen("127.0.0.1", "0")
 	if err != nil {
-		t.Fatalf("listen udp: %v", err)
+		t.Fatalf("listen on 127.0.0.1: %v", err)
 	}
-	port := pc.LocalAddr().(*net.UDPAddr).Port
+	serve(t, pc, ln, handler)
 
-	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
+	return net.JoinHostPort("127.0.0.1", port)
+}
+
+// listen opens the UDP and the TCP socket of one server. Port "0" takes a UDP
+// port the system picks and the same one for TCP; when that one is taken for
+// TCP, another port is tried.
+func listen(host, port string) (net.PacketConn, net.Listener, string, error) {
+	var lastErr error
+
+	for range 20 {
+		pc, err := net.ListenPacket("udp", net.JoinHostPort(host, port))
+		if err != nil {
+			return nil, nil, "", err
+		}
+		_, picked, _ := net.SplitHostPort(pc.LocalAddr().String())
+
+		ln, err := net.Listen("tcp", net.JoinHostPort(host, picked))
+		if err == nil {
+			return pc, ln, picked, nil
+		}
 		_ = pc.Close()
-		t.Fatalf("listen tcp: %v", err)
+		lastErr = err
+
+		if port != "0" {
+			break
+		}
 	}
+
+	return nil, nil, "", lastErr
+}
+
+// serve answers the queries arriving on both sockets until the test ends.
+func serve(t *testing.T, pc net.PacketConn, ln net.Listener, handler dns.Handler) {
+	t.Helper()
 
 	udp := &dns.Server{PacketConn: pc, Handler: handler}
 	tcp := &dns.Server{Listener: ln, Handler: handler}
@@ -46,8 +74,6 @@ func startServer(t *testing.T, handler dns.HandlerFunc) string {
 		_ = udp.Shutdown()
 		_ = tcp.Shutdown()
 	})
-
-	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 }
 
 // zoneHandler answers the queries a successful propagation check makes.

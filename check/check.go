@@ -6,6 +6,13 @@
 // challenge/internal, which cannot be imported from outside the lego module,
 // so the queries are reimplemented on miekg/dns. The zone apex lookup still
 // reuses lego's exported dns01.Client.
+//
+// Two things differ from lego. The authoritative nameservers are reached by
+// address: their names are resolved on the configured recursive nameservers,
+// IPv4 comes first and a query that times out is sent once more. And an
+// answer to an authoritative query that lacks the AA flag is pointed out in
+// the detail, because that is what a network that intercepts DNS looks like
+// (nginxui/plugin-dns01#9).
 package check
 
 import (
@@ -13,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,8 +55,9 @@ type Options struct {
 	FQDN string
 	// Value is the expected TXT payload.
 	Value string
-	// RecursiveNameservers are queried for the recursive check and for the
-	// zone apex lookup. Empty means the system resolvers.
+	// RecursiveNameservers are queried for the recursive check, for the zone
+	// apex lookup and for the addresses of the authoritative nameservers.
+	// Empty means the system resolvers.
 	RecursiveNameservers []string
 	// DisableCNAME stops the check from following the challenge record's CNAME.
 	DisableCNAME bool
@@ -86,7 +96,7 @@ func Propagated(ctx context.Context, opts Options) (protocol.DNS01CheckResult, e
 	}
 
 	if !opts.DisableRecursiveNSPropagation {
-		if err := c.checkNameservers(ctx, effective, c.recursive, false, true); err != nil {
+		if _, err := c.checkNameservers(ctx, effective, c.recursive, false); err != nil {
 			return notReady(effective, fmt.Sprintf("recursive nameservers: %v", err)), nil
 		}
 	}
@@ -103,15 +113,32 @@ func Propagated(ctx context.Context, opts Options) (protocol.DNS01CheckResult, e
 	if err != nil {
 		return notReady(effective, fmt.Sprintf("authoritative nameservers: %v", err)), nil
 	}
-	if err := c.checkNameservers(ctx, effective, nameservers, true, false); err != nil {
-		return notReady(effective, fmt.Sprintf("authoritative nameservers: %v", err)), nil
+	notAuthoritative, err := c.checkNameservers(ctx, effective, nameservers, true)
+	if err != nil {
+		return notReady(effective, fmt.Sprintf("authoritative nameservers: %v%s", err, interceptionHint(notAuthoritative))), nil
 	}
 
 	return protocol.DNS01CheckResult{
 		Ready:         true,
 		EffectiveFQDN: dns01.UnFqdn(effective),
-		Detail:        fmt.Sprintf("the record is visible on %d authoritative nameserver(s)", len(nameservers)),
+		Detail: fmt.Sprintf("the record is visible on %d authoritative nameserver(s)%s",
+			len(nameservers), interceptionHint(notAuthoritative)),
 	}, nil
+}
+
+// interceptionHint names the nameservers that answered an authoritative query
+// without the AA flag. An authoritative nameserver sets the flag on what it
+// answers from its own zone, so its absence suggests that something else
+// answered: a fake-ip proxy or a transparent DNS redirect hands the query to a
+// forwarding resolver. It is a hint for the person reading the detail only.
+// The result of the check never depends on the flag, since such a resolver can
+// return the right record as well as a stale answer.
+func interceptionHint(nameservers []string) string {
+	if len(nameservers) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (%s answered without AA; a forwarding resolver may have intercepted the query)",
+		strings.Join(nameservers, ", "))
 }
 
 func notReady(fqdn, detail string) protocol.DNS01CheckResult {
@@ -125,14 +152,25 @@ func notReady(fqdn, detail string) protocol.DNS01CheckResult {
 // client holds the resolvers and the miekg/dns clients used for one check.
 type client struct {
 	recursive []string
-	value     string
-	nsPort    string
+	// recursiveConfigured is false when recursive holds the system resolvers
+	// because the user configured none.
+	recursiveConfigured bool
+	value               string
+	nsPort              string
+	timeout             time.Duration
 
 	udp *dns.Client
 	tcp *dns.Client
 
 	// zone resolves the zone apex through lego's exported client.
 	zone *dns01.Client
+
+	// lookupIP resolves a nameserver name through the system resolver.
+	lookupIP func(ctx context.Context, network, host string) ([]net.IP, error)
+	// ipv6First is set once an IPv6 address answered after an IPv4 address
+	// of the same nameserver timed out, so that the remaining nameservers of
+	// this check do not each wait for IPv4 again.
+	ipv6First bool
 }
 
 func newClient(opts Options) *client {
@@ -147,7 +185,8 @@ func newClient(opts Options) *client {
 	}
 
 	recursive := normalizeNameservers(opts.RecursiveNameservers)
-	if len(recursive) == 0 {
+	recursiveConfigured := len(recursive) > 0
+	if !recursiveConfigured {
 		recursive = systemNameservers()
 	}
 
@@ -156,12 +195,15 @@ func newClient(opts Options) *client {
 	legoOpts.Timeout = timeout
 
 	return &client{
-		recursive: recursive,
-		value:     opts.Value,
-		nsPort:    nsPort,
-		udp:       &dns.Client{Net: "udp", Timeout: timeout},
-		tcp:       &dns.Client{Net: "tcp", Timeout: timeout},
-		zone:      dns01.NewClient(legoOpts),
+		recursive:           recursive,
+		recursiveConfigured: recursiveConfigured,
+		value:               opts.Value,
+		nsPort:              nsPort,
+		timeout:             timeout,
+		udp:                 &dns.Client{Net: "udp", Timeout: timeout},
+		tcp:                 &dns.Client{Net: "tcp", Timeout: timeout},
+		zone:                dns01.NewClient(legoOpts),
+		lookupIP:            net.DefaultResolver.LookupIP,
 	}
 }
 
@@ -191,12 +233,27 @@ func systemNameservers() []string {
 	return fallbackNameservers
 }
 
-// exchange sends one query, retrying over TCP when the answer is truncated.
-func (c *client) exchange(ctx context.Context, msg *dns.Msg, ns string) (*dns.Msg, error) {
+// newQuery builds the question every query of the check sends.
+func newQuery(fqdn string, rtype uint16, recursive bool) *dns.Msg {
+	msg := new(dns.Msg)
+	msg.SetQuestion(fqdn, rtype)
+	msg.SetEdns0(4096, false)
+	msg.RecursionDesired = recursive
+	return msg
+}
+
+// send sends one query, retrying over TCP when the answer is truncated.
+func (c *client) send(ctx context.Context, msg *dns.Msg, ns string) (*dns.Msg, error) {
 	r, _, err := c.udp.ExchangeContext(ctx, msg, ns)
 	if r != nil && r.Truncated {
 		r, _, err = c.tcp.ExchangeContext(ctx, msg, ns)
 	}
+	return r, err
+}
+
+// exchange is send with the nameserver named in the error.
+func (c *client) exchange(ctx context.Context, msg *dns.Msg, ns string) (*dns.Msg, error) {
+	r, err := c.send(ctx, msg, ns)
 	if err != nil {
 		return r, fmt.Errorf("DNS call to %s failed: %w", ns, err)
 	}
@@ -210,10 +267,7 @@ func (c *client) query(ctx context.Context, fqdn string, rtype uint16, nameserve
 		return nil, errors.New("empty list of nameservers")
 	}
 
-	msg := new(dns.Msg)
-	msg.SetQuestion(fqdn, rtype)
-	msg.SetEdns0(4096, false)
-	msg.RecursionDesired = recursive
+	msg := newQuery(fqdn, rtype, recursive)
 
 	var (
 		last    *dns.Msg
@@ -301,35 +355,215 @@ func (c *client) authoritativeNameservers(ctx context.Context, fqdn string) ([]s
 }
 
 // checkNameservers requires every given nameserver to answer with the expected
-// TXT record.
-func (c *client) checkNameservers(ctx context.Context, fqdn string, nameservers []string, addPort, recursive bool) error {
+// TXT record. With authoritative set the nameservers are the names of the
+// zone's nameservers, asked without recursion; otherwise they are the
+// addresses of recursive nameservers. It also returns the authoritative
+// nameservers that answered without the AA flag, up to and including the one
+// that failed the check.
+func (c *client) checkNameservers(ctx context.Context, fqdn string, nameservers []string, authoritative bool) (notAuthoritative []string, err error) {
 	if len(nameservers) == 0 {
-		return errors.New("empty list of nameservers")
+		return nil, errors.New("empty list of nameservers")
 	}
 
 	for _, ns := range nameservers {
 		target := ns
-		if addPort {
-			target = net.JoinHostPort(strings.TrimSuffix(ns, "."), c.nsPort)
-		}
 
-		r, err := c.query(ctx, fqdn, dns.TypeTXT, []string{target}, recursive)
+		var r *dns.Msg
+		if authoritative {
+			target = net.JoinHostPort(strings.TrimSuffix(ns, "."), c.nsPort)
+			r, err = c.queryAuthoritative(ctx, fqdn, ns)
+		} else {
+			r, err = c.query(ctx, fqdn, dns.TypeTXT, []string{target}, true)
+		}
 		if err != nil {
-			return err
+			return notAuthoritative, err
 		}
 		if r == nil {
-			return fmt.Errorf("NS %s returned no answer for %s", target, fqdn)
+			return notAuthoritative, fmt.Errorf("NS %s returned no answer for %s", target, fqdn)
+		}
+		if authoritative && !r.Authoritative {
+			notAuthoritative = append(notAuthoritative, target)
 		}
 		if r.Rcode != dns.RcodeSuccess {
-			return fmt.Errorf("NS %s returned %s for %s", target, dns.RcodeToString[r.Rcode], fqdn)
+			return notAuthoritative, fmt.Errorf("NS %s returned %s for %s", target, dns.RcodeToString[r.Rcode], fqdn)
 		}
 
 		if !containsTXT(r, c.value) {
-			return fmt.Errorf("NS %s did not return the expected TXT record for %s", target, fqdn)
+			return notAuthoritative, fmt.Errorf("NS %s did not return the expected TXT record for %s", target, fqdn)
 		}
 	}
 
-	return nil
+	return notAuthoritative, nil
+}
+
+// queryAuthoritative asks one authoritative nameserver for the TXT record of
+// fqdn. The nameserver is reached by address, in the order nameserverAddrs
+// gives. An address that cannot be reached at all, such as an IPv4 address on
+// a host without IPv4, costs no time and the next one is asked. A query that
+// times out is sent once more: to the next address that can be reached, or to
+// the same address when there is no other. A second timeout fails the query,
+// so a nameserver that does not answer costs two timeouts at most.
+func (c *client) queryAuthoritative(ctx context.Context, fqdn, ns string) (*dns.Msg, error) {
+	target := net.JoinHostPort(strings.TrimSuffix(ns, "."), c.nsPort)
+
+	addrs, err := c.nameserverAddrs(ctx, ns)
+	if err != nil {
+		return nil, fmt.Errorf("DNS call to %s failed: %w", target, err)
+	}
+
+	msg := newQuery(fqdn, dns.TypeTXT, false)
+
+	var (
+		timedOut netip.Addr
+		lastErr  error
+	)
+
+	for _, addr := range addrs {
+		r, err := c.send(ctx, msg.Copy(), net.JoinHostPort(addr.String(), c.nsPort))
+		if err == nil {
+			if timedOut.Is4() && addr.Is6() {
+				c.ipv6First = true
+			}
+			return r, nil
+		}
+		lastErr = err
+
+		if ctx.Err() != nil {
+			break
+		}
+		if !isTimeout(err) {
+			continue
+		}
+		if timedOut.IsValid() {
+			timedOut = netip.Addr{}
+			break
+		}
+		timedOut = addr
+	}
+
+	// No other address answered and the retry is still unused: ask the address
+	// that timed out again.
+	if timedOut.IsValid() && ctx.Err() == nil {
+		r, err := c.send(ctx, msg.Copy(), net.JoinHostPort(timedOut.String(), c.nsPort))
+		if err == nil {
+			return r, nil
+		}
+		lastErr = err
+	}
+
+	return nil, fmt.Errorf("DNS call to %s failed: %w", target, lastErr)
+}
+
+// isTimeout tells a query that got no answer in time from one that failed
+// right away.
+func isTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// nameserverAddrs returns the addresses of an authoritative nameserver, IPv4
+// first: a host with an IPv6 route that leads nowhere would otherwise send
+// the query there and wait for nothing.
+//
+// The name is resolved on the configured recursive nameservers, the ones that
+// already found the zone and its nameservers, so that the check does not
+// depend on what the system resolver answers for it. Without configured
+// recursive nameservers, or when they know no address for the name, the
+// system resolver is asked, as before.
+func (c *client) nameserverAddrs(ctx context.Context, ns string) ([]netip.Addr, error) {
+	host := strings.TrimSuffix(ns, ".")
+
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{addr}, nil
+	}
+
+	var addrs []netip.Addr
+	if c.recursiveConfigured {
+		addrs = c.lookupOnRecursive(ctx, dns.Fqdn(host))
+	}
+	if len(addrs) == 0 {
+		lookupCtx, cancel := context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+
+		ips, err := c.lookupIP(lookupCtx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range ips {
+			if addr, ok := netip.AddrFromSlice(ip); ok {
+				addrs = append(addrs, addr.Unmap())
+			}
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("no address found for %s", host)
+	}
+
+	preferred := netip.Addr.Is4
+	if c.ipv6First {
+		preferred = netip.Addr.Is6
+	}
+	// Stable, so the order the resolver gave is kept within a family.
+	slices.SortStableFunc(addrs, func(a, b netip.Addr) int {
+		switch {
+		case preferred(a) == preferred(b):
+			return 0
+		case preferred(a):
+			return -1
+		default:
+			return 1
+		}
+	})
+	return addrs, nil
+}
+
+// lookupOnRecursive asks the recursive nameservers for the A and AAAA records
+// of a nameserver name. Like query, it takes the first nameserver that returns
+// records. The AAAA lookup then goes to the nameserver that had the A records
+// and to no other: most nameserver names have no AAAA record, and that must not
+// send the lookup on to every other recursive nameserver, one of which may be
+// down and cost a timeout for each nameserver of the zone.
+func (c *client) lookupOnRecursive(ctx context.Context, name string) []netip.Addr {
+	var addrs []netip.Addr
+
+	servers := c.recursive
+	for i, ns := range servers {
+		if addrs = c.lookupAddrs(ctx, name, dns.TypeA, ns); len(addrs) > 0 {
+			servers = servers[i : i+1]
+			break
+		}
+	}
+
+	for _, ns := range servers {
+		if v6 := c.lookupAddrs(ctx, name, dns.TypeAAAA, ns); len(v6) > 0 {
+			return append(addrs, v6...)
+		}
+	}
+
+	return addrs
+}
+
+// lookupAddrs returns the addresses one recursive nameserver has for a name.
+func (c *client) lookupAddrs(ctx context.Context, name string, rtype uint16, ns string) []netip.Addr {
+	r, err := c.send(ctx, newQuery(name, rtype, true), ns)
+	if err != nil || r == nil || r.Rcode != dns.RcodeSuccess {
+		return nil
+	}
+
+	var addrs []netip.Addr
+	for _, rr := range r.Answer {
+		var ip net.IP
+		switch record := rr.(type) {
+		case *dns.A:
+			ip = record.A
+		case *dns.AAAA:
+			ip = record.AAAA
+		}
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			addrs = append(addrs, addr.Unmap())
+		}
+	}
+	return addrs
 }
 
 func containsTXT(msg *dns.Msg, value string) bool {
