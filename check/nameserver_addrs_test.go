@@ -110,8 +110,8 @@ func testClient(recursive ...string) *client {
 
 // Without configured recursive nameservers the name goes to the system
 // resolver, as it did when the dialer resolved it, and no DNS query is sent
-// for it. The addresses come back IPv4 first, in the resolver's order within
-// a family.
+// for it. The addresses come back in the resolver's order, whichever family
+// it puts first.
 func TestNameserverAddrsWithoutRecursiveNameserversAsksTheSystemResolver(t *testing.T) {
 	addr, queries := startRecursive(t, addressHandler([]string{"192.0.2.99"}, nil))
 
@@ -128,7 +128,7 @@ func TestNameserverAddrsWithoutRecursiveNameserversAsksTheSystemResolver(t *test
 		t.Fatalf("nameserverAddrs: %v", err)
 	}
 
-	want := []string{"192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"}
+	want := []string{"2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2"}
 	if got := addrStrings(addrs); !slices.Equal(got, want) {
 		t.Fatalf("addresses = %v, want %v", got, want)
 	}
@@ -140,6 +140,8 @@ func TestNameserverAddrsWithoutRecursiveNameserversAsksTheSystemResolver(t *test
 	}
 }
 
+// The A and the AAAA records come in two answers: the IPv6 addresses go first,
+// each family in the order of its answer.
 func TestNameserverAddrsAsksTheConfiguredRecursiveNameservers(t *testing.T) {
 	addr, _ := startRecursive(t, addressHandler([]string{"192.0.2.1", "192.0.2.2"}, []string{"2001:db8::1"}))
 
@@ -152,7 +154,7 @@ func TestNameserverAddrsAsksTheConfiguredRecursiveNameservers(t *testing.T) {
 		t.Fatalf("nameserverAddrs: %v", err)
 	}
 
-	want := []string{"192.0.2.1", "192.0.2.2", "2001:db8::1"}
+	want := []string{"2001:db8::1", "192.0.2.1", "192.0.2.2"}
 	if got := addrStrings(addrs); !slices.Equal(got, want) {
 		t.Fatalf("addresses = %v, want %v", got, want)
 	}
@@ -161,19 +163,59 @@ func TestNameserverAddrsAsksTheConfiguredRecursiveNameservers(t *testing.T) {
 	}
 }
 
-// Once an IPv6 address answered where IPv4 timed out, the order turns around.
-func TestNameserverAddrsPutsIPv6FirstAfterIPv4TimedOut(t *testing.T) {
-	addr, _ := startRecursive(t, addressHandler([]string{"192.0.2.1"}, []string{"2001:db8::1"}))
+// Once the retry got its answer from the other address family, that family
+// comes first for the rest of the check, whoever resolved the name. The order
+// within a family stays the resolver's.
+func TestNameserverAddrsPutsTheFamilyThatAnsweredTheRetryFirst(t *testing.T) {
+	recursive, _ := startRecursive(t, addressHandler([]string{"192.0.2.1", "192.0.2.2"}, []string{"2001:db8::1"}))
 
-	c := testClient(addr)
-	c.ipv6First = true
-
-	addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
-	if err != nil {
-		t.Fatalf("nameserverAddrs: %v", err)
+	cases := []struct {
+		name      string
+		recursive []string
+		system    []net.IP
+		answered  family
+		want      []string
+	}{
+		{
+			name:     "system resolver, IPv4 answered",
+			system:   parseIPs("2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2"),
+			answered: ipv4,
+			want:     []string{"192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"},
+		},
+		{
+			name:     "system resolver, IPv6 answered",
+			system:   parseIPs("192.0.2.1", "2001:db8::1", "192.0.2.2", "2001:db8::2"),
+			answered: ipv6,
+			want:     []string{"2001:db8::1", "2001:db8::2", "192.0.2.1", "192.0.2.2"},
+		},
+		{
+			name:      "recursive nameserver, IPv4 answered",
+			recursive: []string{recursive},
+			answered:  ipv4,
+			want:      []string{"192.0.2.1", "192.0.2.2", "2001:db8::1"},
+		},
+		{
+			name:      "recursive nameserver, IPv6 answered",
+			recursive: []string{recursive},
+			answered:  ipv6,
+			want:      []string{"2001:db8::1", "192.0.2.1", "192.0.2.2"},
+		},
 	}
-	if got, want := addrStrings(addrs), []string{"2001:db8::1", "192.0.2.1"}; !slices.Equal(got, want) {
-		t.Fatalf("addresses = %v, want %v", got, want)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(tc.recursive...)
+			c.lookupIP = (&systemResolver{ips: tc.system}).lookup
+			c.answered = tc.answered
+
+			addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
+			if err != nil {
+				t.Fatalf("nameserverAddrs: %v", err)
+			}
+			if got := addrStrings(addrs); !slices.Equal(got, tc.want) {
+				t.Fatalf("addresses = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -253,7 +295,7 @@ func TestNameserverAddrsGoesOnToTheNextRecursiveNameserver(t *testing.T) {
 			if err != nil {
 				t.Fatalf("nameserverAddrs: %v", err)
 			}
-			if got, want := addrStrings(addrs), []string{"192.0.2.2", "2001:db8::2"}; !slices.Equal(got, want) {
+			if got, want := addrStrings(addrs), []string{"2001:db8::2", "192.0.2.2"}; !slices.Equal(got, want) {
 				t.Fatalf("addresses = %v, want %v", got, want)
 			}
 		})
@@ -381,19 +423,29 @@ func TestNameserverAddrsWaitsForASilentRecursiveNameserverOnlyOnce(t *testing.T)
 }
 
 // The system resolver the client is built with resolves a name without any
-// DNS query here: localhost comes from the hosts file. Its IPv4 address comes
-// first whatever order the resolver gives.
+// DNS query here: localhost comes from the hosts file. The addresses are the
+// ones the resolver gives, in its order.
 func TestNameserverAddrsThroughTheSystemResolver(t *testing.T) {
-	addrs, _, err := testClient().nameserverAddrs(t.Context(), "localhost.")
+	ips, err := net.DefaultResolver.LookupIP(t.Context(), "ip", "localhost")
 	if err != nil {
 		t.Skipf("the system resolver does not know localhost: %v", err)
 	}
-	got := addrStrings(addrs)
-	if !slices.Contains(got, "127.0.0.1") {
-		t.Skipf("localhost has no IPv4 address here: %v", got)
+	var want []string
+	for _, ip := range ips {
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			want = append(want, addr.Unmap().String())
+		}
 	}
-	if got[0] != "127.0.0.1" {
-		t.Fatalf("addresses = %v, want 127.0.0.1 first", got)
+
+	addrs, onRecursive, err := testClient().nameserverAddrs(t.Context(), "localhost.")
+	if err != nil {
+		t.Fatalf("nameserverAddrs: %v", err)
+	}
+	if got := addrStrings(addrs); !slices.Equal(got, want) {
+		t.Fatalf("addresses = %v, want the system resolver's %v", got, want)
+	}
+	if onRecursive {
+		t.Fatal("onRecursive = true without configured recursive nameservers")
 	}
 }
 
@@ -497,5 +549,329 @@ func TestQueryAuthoritativeAsksTheSystemResolverWhenNoAddressCanBeReached(t *tes
 	}
 	if c.retried {
 		t.Fatal("the retry was used up although nothing timed out")
+	}
+}
+
+const testChallenge = "_acme-challenge.example.com."
+
+// listenOn opens a UDP socket on the same port of every host, a port the
+// system picks, and returns the sockets in the order of the hosts. It skips
+// the test on a machine that lacks one of the addresses.
+func listenOn(t *testing.T, hosts ...string) (conns []net.PacketConn, port string) {
+	t.Helper()
+
+	for _, host := range hosts {
+		probe, err := net.ListenPacket("udp", net.JoinHostPort(host, "0"))
+		if err != nil {
+			t.Skipf("this machine has no address %s: %v", host, err)
+		}
+		_ = probe.Close()
+	}
+
+	for range 20 {
+		conns, port = conns[:0], "0"
+
+		for _, host := range hosts {
+			pc, err := net.ListenPacket("udp", net.JoinHostPort(host, port))
+			if err != nil {
+				// The port of the first host is taken on this one: try another.
+				break
+			}
+			_, port, _ = net.SplitHostPort(pc.LocalAddr().String())
+			conns = append(conns, pc)
+		}
+
+		if len(conns) == len(hosts) {
+			return conns, port
+		}
+		for _, pc := range conns {
+			_ = pc.Close()
+		}
+	}
+
+	t.Fatalf("found no port that is free on all of %v", hosts)
+	return nil, ""
+}
+
+// serveUDP serves handler on pc until the test ends and counts the queries.
+func serveUDP(t *testing.T, pc net.PacketConn, handler dns.HandlerFunc) *atomic.Int32 {
+	t.Helper()
+
+	queries := new(atomic.Int32)
+	server := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		queries.Add(1)
+		handler(w, req)
+	})}
+
+	go func() { _ = server.ActivateAndServe() }()
+	t.Cleanup(func() { _ = server.Shutdown() })
+
+	return queries
+}
+
+// txtHandler is an authoritative nameserver that holds value for every name.
+func txtHandler(value string) dns.HandlerFunc {
+	return func(w dns.ResponseWriter, req *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(req)
+		m.Authoritative = true
+		m.Answer = append(m.Answer, &dns.TXT{
+			Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60},
+			Txt: []string{value},
+		})
+		_ = w.WriteMsg(m)
+	}
+}
+
+// silent is a nameserver that leaves every query unanswered.
+func silent(dns.ResponseWriter, *dns.Msg) {}
+
+// systemClient is a client without configured recursive nameservers. Its
+// system resolver gives ips for every name, and the authoritative nameservers
+// are asked on port.
+func systemClient(port string, ips ...string) *client {
+	c := testClient()
+	c.nsPort = port
+	c.lookupIP = (&systemResolver{ips: parseIPs(ips...)}).lookup
+	return c
+}
+
+// The first query goes to the address the system resolver puts first, whatever
+// its family: that is where the dialer sent it when it was given the name.
+func TestQueryAuthoritativeAsksInTheSystemResolversOrder(t *testing.T) {
+	conns, port := listenOn(t, "127.0.0.1", "::1")
+	v4 := serveUDP(t, conns[0], txtHandler("on-ipv4"))
+	v6 := serveUDP(t, conns[1], txtHandler("on-ipv6"))
+
+	cases := []struct {
+		name         string
+		ips          []string
+		want         string
+		want4, want6 int32
+	}{
+		{name: "IPv6 first", ips: []string{"::1", "127.0.0.1"}, want: "on-ipv6", want6: 1},
+		{name: "IPv4 first", ips: []string{"127.0.0.1", "::1"}, want: "on-ipv4", want4: 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before4, before6 := v4.Load(), v6.Load()
+
+			c := systemClient(port, tc.ips...)
+
+			r, err := c.queryAuthoritative(t.Context(), testChallenge, testNameserver)
+			if err != nil {
+				t.Fatalf("queryAuthoritative: %v", err)
+			}
+			if !containsTXT(r, tc.want) {
+				t.Fatalf("answer = %v, want the record %q", r, tc.want)
+			}
+			if got4, got6 := v4.Load()-before4, v6.Load()-before6; got4 != tc.want4 || got6 != tc.want6 {
+				t.Fatalf("queries: IPv4 = %d, IPv6 = %d, want %d and %d", got4, got6, tc.want4, tc.want6)
+			}
+			if c.retried || c.answered != noFamily {
+				t.Fatalf("retried = %v, answered = %v, want neither without a timeout", c.retried, c.answered)
+			}
+		})
+	}
+}
+
+// When the first address times out, the retry goes to the other family, and
+// the next nameserver of the check is asked over that family right away: the
+// one that timed out would time out again, with no retry left.
+func TestQueryAuthoritativeRetriesOnTheOtherFamily(t *testing.T) {
+	cases := []struct {
+		name string
+		// ips is the system resolver's order: the family that is silent first.
+		ips    []string
+		silent family
+	}{
+		{name: "IPv6 times out", ips: []string{"::1", "127.0.0.1"}, silent: ipv6},
+		{name: "IPv4 times out", ips: []string{"127.0.0.1", "::1"}, silent: ipv4},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			conns, port := listenOn(t, "127.0.0.1", "::1")
+			dead, alive := conns[0], conns[1]
+			if tc.silent == ipv6 {
+				dead, alive = conns[1], conns[0]
+			}
+			deadQueries := serveUDP(t, dead, silent)
+			aliveQueries := serveUDP(t, alive, txtHandler("v"))
+
+			c := systemClient(port, tc.ips...)
+
+			for i, ns := range []string{testNameserver, "ns2.nameservers.invalid."} {
+				r, err := c.queryAuthoritative(t.Context(), testChallenge, ns)
+				if err != nil {
+					t.Fatalf("queryAuthoritative(%s): %v", ns, err)
+				}
+				if !containsTXT(r, "v") {
+					t.Fatalf("answer of %s = %v, want the TXT record", ns, r)
+				}
+				if got, want := aliveQueries.Load(), int32(i+1); got != want {
+					t.Fatalf("after %s: queries to the family that answers = %d, want %d", ns, got, want)
+				}
+				if got := deadQueries.Load(); got != 1 {
+					t.Fatalf("after %s: queries to the silent family = %d, want 1", ns, got)
+				}
+			}
+
+			if !c.retried || c.answered != tc.silent.other() {
+				t.Fatalf("retried = %v, answered = %v, want the retry used and family %v remembered",
+					c.retried, c.answered, tc.silent.other())
+			}
+		})
+	}
+}
+
+// A nameserver with addresses of one family only gets its retry on the next
+// address, and no family is put first after it.
+func TestQueryAuthoritativeRetriesOnTheNextAddressOfTheSameFamily(t *testing.T) {
+	t.Parallel()
+
+	conns, port := listenOn(t, "127.0.0.1", "127.0.0.2")
+	first := serveUDP(t, conns[0], silent)
+	second := serveUDP(t, conns[1], txtHandler("v"))
+
+	c := systemClient(port, "127.0.0.1", "127.0.0.2")
+
+	r, err := c.queryAuthoritative(t.Context(), testChallenge, testNameserver)
+	if err != nil {
+		t.Fatalf("queryAuthoritative: %v", err)
+	}
+	if !containsTXT(r, "v") {
+		t.Fatalf("answer = %v, want the TXT record", r)
+	}
+	if got1, got2 := first.Load(), second.Load(); got1 != 1 || got2 != 1 {
+		t.Fatalf("queries: first address = %d, second address = %d, want 1 and 1", got1, got2)
+	}
+	if !c.retried || c.answered != noFamily {
+		t.Fatalf("retried = %v, answered = %v, want the retry used and no family remembered", c.retried, c.answered)
+	}
+}
+
+// The other family goes before the next address of the family that timed out.
+func TestQueryAuthoritativeRetriesOnTheOtherFamilyBeforeTheSameOne(t *testing.T) {
+	t.Parallel()
+
+	conns, port := listenOn(t, "127.0.0.1", "127.0.0.2", "::1")
+	first := serveUDP(t, conns[0], silent)
+	sameFamily := serveUDP(t, conns[1], txtHandler("same-family"))
+	otherFamily := serveUDP(t, conns[2], txtHandler("other-family"))
+
+	c := systemClient(port, "127.0.0.1", "127.0.0.2", "::1")
+
+	r, err := c.queryAuthoritative(t.Context(), testChallenge, testNameserver)
+	if err != nil {
+		t.Fatalf("queryAuthoritative: %v", err)
+	}
+	if !containsTXT(r, "other-family") {
+		t.Fatalf("answer = %v, want the record of the IPv6 address", r)
+	}
+	if got1, got2, got3 := first.Load(), sameFamily.Load(), otherFamily.Load(); got1 != 1 || got2 != 0 || got3 != 1 {
+		t.Fatalf("queries: 127.0.0.1 = %d, 127.0.0.2 = %d, ::1 = %d, want 1, 0 and 1", got1, got2, got3)
+	}
+}
+
+// Both families silent: the query fails after the first query and one retry,
+// with the timeout as its error.
+func TestQueryAuthoritativeFailsWhenTheOtherFamilyTimesOutToo(t *testing.T) {
+	t.Parallel()
+
+	conns, port := listenOn(t, "127.0.0.1", "::1")
+	v4 := serveUDP(t, conns[0], silent)
+	v6 := serveUDP(t, conns[1], silent)
+
+	c := systemClient(port, "::1", "127.0.0.1")
+
+	_, err := c.queryAuthoritative(t.Context(), testChallenge, testNameserver)
+	if !isTimeout(err) {
+		t.Fatalf("err = %v, want a timeout", err)
+	}
+	if got4, got6 := v4.Load(), v6.Load(); got4 != 1 || got6 != 1 {
+		t.Fatalf("queries: IPv4 = %d, IPv6 = %d, want 1 and 1", got4, got6)
+	}
+	if c.answered != noFamily {
+		t.Fatalf("answered = %v, want no family remembered when none answered", c.answered)
+	}
+}
+
+// The steps that can make a check longer end with the extra time, which is two
+// query timeouts from the start of the check.
+func TestExtraContextEndsWithTheExtraTime(t *testing.T) {
+	before := time.Now()
+	c := testClient()
+	after := time.Now()
+
+	const window = 2 * time.Second // testClient sets a query timeout of one second
+	if c.extraUntil.Before(before.Add(window)) || c.extraUntil.After(after.Add(window)) {
+		t.Fatalf("extra time ends %v after the start, want %v", c.extraUntil.Sub(before), window)
+	}
+
+	extra, cancel, ok := c.extraContext(t.Context())
+	if !ok {
+		t.Fatal("ok = false while the extra time lasts")
+	}
+	defer cancel()
+	if deadline, has := extra.Deadline(); !has || !deadline.Equal(c.extraUntil) {
+		t.Fatalf("deadline = %v (%v), want the end of the extra time %v", deadline, has, c.extraUntil)
+	}
+
+	c.extraUntil = time.Now()
+	if _, _, ok := c.extraContext(t.Context()); ok {
+		t.Fatal("ok = true after the extra time")
+	}
+}
+
+// Once the extra time is over a query that times out is not sent again: the
+// check fails on the first timeout, as it did before there was a retry.
+func TestQueryAuthoritativeDoesNotRetryAfterTheExtraTime(t *testing.T) {
+	t.Parallel()
+
+	conns, port := listenOn(t, "127.0.0.1", "::1")
+	v4 := serveUDP(t, conns[0], txtHandler("v"))
+	v6 := serveUDP(t, conns[1], silent)
+
+	c := systemClient(port, "::1", "127.0.0.1")
+	c.extraUntil = time.Now()
+
+	_, err := c.queryAuthoritative(t.Context(), testChallenge, testNameserver)
+	if !isTimeout(err) {
+		t.Fatalf("err = %v, want the timeout of the first query", err)
+	}
+	if got4, got6 := v4.Load(), v6.Load(); got4 != 0 || got6 != 1 {
+		t.Fatalf("queries: IPv4 = %d, IPv6 = %d, want 0 and 1", got4, got6)
+	}
+	if c.retried {
+		t.Fatal("the retry was used after the extra time")
+	}
+}
+
+// Once the extra time is over the names go to the system resolver, also with
+// configured recursive nameservers, which are not asked any more.
+func TestNameserverAddrsAsksTheSystemResolverAfterTheExtraTime(t *testing.T) {
+	recursive, queries := startRecursive(t, addressHandler([]string{"192.0.2.1"}, []string{"2001:db8::1"}))
+
+	c := testClient(recursive)
+	system := &systemResolver{ips: parseIPs("192.0.2.7")}
+	c.lookupIP = system.lookup
+	c.extraUntil = time.Now()
+
+	addrs, onRecursive, err := c.nameserverAddrs(t.Context(), testNameserver)
+	if err != nil {
+		t.Fatalf("nameserverAddrs: %v", err)
+	}
+	if got, want := addrStrings(addrs), []string{"192.0.2.7"}; !slices.Equal(got, want) {
+		t.Fatalf("addresses = %v, want %v", got, want)
+	}
+	if onRecursive {
+		t.Fatal("onRecursive = true for addresses of the system resolver")
+	}
+	if got := queries.Load(); got != 0 {
+		t.Fatalf("recursive nameserver got %d queries, want 0", got)
 	}
 }

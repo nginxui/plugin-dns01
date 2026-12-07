@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -184,6 +185,34 @@ func startIPv6OnlyServer(t *testing.T, handler dns.Handler) string {
 	}
 
 	t.Fatal("found no port of ::1 that is unused on 127.0.0.1")
+	return ""
+}
+
+// startIPv4OnlyServer serves handler on a port of 127.0.0.1 that nothing uses
+// on ::1, and returns the port.
+func startIPv4OnlyServer(t *testing.T, handler dns.Handler) string {
+	t.Helper()
+	requireIPv6Loopback(t)
+
+	for range 20 {
+		pc, ln, port, err := listen("127.0.0.1", "0")
+		if err != nil {
+			t.Fatalf("listen on 127.0.0.1: %v", err)
+		}
+		probe, err := net.ListenPacket("udp", net.JoinHostPort("::1", port))
+		if err != nil {
+			// Something has the port on ::1: try another one.
+			_ = pc.Close()
+			_ = ln.Close()
+			continue
+		}
+		_ = probe.Close()
+
+		serve(t, pc, ln, handler)
+		return port
+	}
+
+	t.Fatal("found no port of 127.0.0.1 that is unused on ::1")
 	return ""
 }
 
@@ -386,11 +415,13 @@ func TestFailureNamesTheNameserver(t *testing.T) {
 	}
 }
 
-// On a dual-stack nameserver the query goes to the IPv4 address. The server on
-// ::1 holds another value: asking it would fail the check.
-func TestDualStackNameserverPrefersIPv4(t *testing.T) {
-	v4 := &fakeZone{value: txtValue, aa: true, nsNames: []string{nsName}, a: []string{"127.0.0.1"}, aaaa: []string{"::1"}}
-	v6 := &fakeZone{value: "the-value-on-ipv6", aa: true}
+// A dual-stack nameserver whose addresses come from the recursive nameservers
+// is asked over IPv6 first, which is where the system resolver's order sends
+// the query on a host with IPv6. The server on 127.0.0.1 holds another value
+// for the challenge: asking it would fail the check.
+func TestDualStackNameserverOfTheRecursiveNameserversIsAskedOverIPv6First(t *testing.T) {
+	v4 := &fakeZone{value: "the-value-on-ipv4", aa: true, nsNames: []string{nsName}, a: []string{"127.0.0.1"}, aaaa: []string{"::1"}}
+	v6 := &fakeZone{value: txtValue, aa: true}
 	addr := startDualStackServers(t, v4, v6)
 
 	ready, detail := propagated(t, authoritativeOptions(addr))
@@ -400,12 +431,12 @@ func TestDualStackNameserverPrefersIPv4(t *testing.T) {
 	if lookups := v4.seenLookups(); !slices.Contains(lookups, "A "+nsName) || !slices.Contains(lookups, "AAAA "+nsName) {
 		t.Fatalf("lookups = %v, want both address families looked up", lookups)
 	}
-	if got := v6.authoritativeQueries(); got != 0 {
-		t.Fatalf("queries to the IPv6 address = %d, want 0", got)
+	if got4, got6 := v4.authoritativeQueries(), v6.authoritativeQueries(); got4 != 0 || got6 != 1 {
+		t.Fatalf("queries: IPv4 = %d, IPv6 = %d, want 0 and 1", got4, got6)
 	}
 }
 
-// Preferring IPv4 must not lose a nameserver that only has an IPv6 address.
+// A nameserver that only has an IPv6 address is found and asked.
 func TestIPv6OnlyNameserverIsQueried(t *testing.T) {
 	v4 := &fakeZone{value: "the-value-on-ipv4", aa: true, nsNames: []string{nsName}, aaaa: []string{"::1"}}
 	v6 := &fakeZone{value: txtValue, aa: true}
@@ -464,18 +495,18 @@ func TestTwoTimeoutsFailTheCheck(t *testing.T) {
 	}
 }
 
-// When an IPv4 address times out, the retry goes to the IPv6 address, not to
-// the nameserver's next IPv4 address: on a host whose IPv4 is routed but leads
+// When the IPv6 address times out, the retry goes to the IPv4 address, not to
+// the nameserver's next IPv6 address: on a host whose IPv6 is routed but leads
 // nowhere that one would time out as well. The next nameserver is then asked
-// over IPv6 right away instead of waiting for IPv4 again.
+// over IPv4 right away instead of waiting for IPv6 again.
 func TestRetryGoesToTheOtherAddressFamily(t *testing.T) {
 	t.Parallel()
 
 	v4 := &fakeZone{
-		value: txtValue, aa: true, drop: -1,
-		nsNames: []string{nsName, nsName2}, a: []string{"127.0.0.1", "127.0.0.1"}, aaaa: []string{"::1"},
+		value: txtValue, aa: true,
+		nsNames: []string{nsName, nsName2}, a: []string{"127.0.0.1"}, aaaa: []string{"::1", "::1"},
 	}
-	v6 := &fakeZone{value: txtValue, aa: true}
+	v6 := &fakeZone{value: txtValue, aa: true, drop: -1}
 	addr := startDualStackServers(t, v4, v6)
 
 	opts := authoritativeOptions(addr)
@@ -485,21 +516,46 @@ func TestRetryGoesToTheOtherAddressFamily(t *testing.T) {
 	if !ready {
 		t.Fatalf("Ready = false, detail = %q", detail)
 	}
-	if got4, got6 := v4.authoritativeQueries(), v6.authoritativeQueries(); got4 != 1 || got6 != 2 {
-		t.Fatalf("queries: IPv4 = %d, IPv6 = %d, want 1 and 2", got4, got6)
+	if got4, got6 := v4.authoritativeQueries(), v6.authoritativeQueries(); got4 != 2 || got6 != 1 {
+		t.Fatalf("queries: IPv4 = %d, IPv6 = %d, want 2 and 1", got4, got6)
 	}
 }
 
-// An address that refuses the query right away, like an IPv4 address on a host
-// without IPv4, is skipped and does not use up the retry: the IPv6 address
-// still gets its second query.
+// An address that refuses the query right away, like an IPv6 address on a host
+// without an IPv6 route, is skipped and does not use up the retry: the IPv4
+// address still gets its second query.
 func TestUnreachableAddressDoesNotUseUpTheRetry(t *testing.T) {
+	// Not parallel: no other test may open a server while this one counts on a
+	// port of ::1 being unused.
+	recursive := &fakeZone{nsNames: []string{nsName}, a: []string{"127.0.0.1"}, aaaa: []string{"::1"}}
+	addr := startServer(t, recursive.ServeDNS)
+
+	// Nothing listens on this port of ::1, the address that is asked first.
+	v4 := &fakeZone{value: txtValue, aa: true, drop: 1}
+	port := startIPv4OnlyServer(t, v4)
+
+	opts := authoritativeOptions(addr)
+	opts.AuthoritativeNSPort = port
+	opts.QueryTimeout = shortTimeout
+
+	ready, detail := propagated(t, opts)
+	if !ready {
+		t.Fatalf("Ready = false, detail = %q", detail)
+	}
+	if got := v4.authoritativeQueries(); got != 2 {
+		t.Fatalf("queries to the IPv4 address = %d, want the query and one retry", got)
+	}
+}
+
+// When the address of the other family cannot be reached, the retry comes back
+// to the address that timed out.
+func TestRetryComesBackWhenTheOtherFamilyCannotBeReached(t *testing.T) {
 	// Not parallel: no other test may open a server while this one counts on a
 	// port of 127.0.0.1 being unused.
 	recursive := &fakeZone{nsNames: []string{nsName}, a: []string{"127.0.0.1"}, aaaa: []string{"::1"}}
 	addr := startServer(t, recursive.ServeDNS)
 
-	// Nothing listens on this port of 127.0.0.1.
+	// Nothing listens on this port of 127.0.0.1, where the retry goes first.
 	v6 := &fakeZone{value: txtValue, aa: true, drop: 1}
 	port := startIPv6OnlyServer(t, v6)
 
@@ -513,6 +569,54 @@ func TestUnreachableAddressDoesNotUseUpTheRetry(t *testing.T) {
 	}
 	if got := v6.authoritativeQueries(); got != 2 {
 		t.Fatalf("queries to the IPv6 address = %d, want the query and one retry", got)
+	}
+}
+
+// An answer that does not fit into a UDP packet is asked for again over TCP,
+// on the address that sent it.
+func TestTruncatedAnswerIsAskedAgainOverTCP(t *testing.T) {
+	cases := []struct {
+		name       string
+		nsNames, a []string
+	}{
+		{name: "nameserver given by address"},
+		{name: "nameserver resolved on the recursive nameservers", nsNames: []string{nsName}, a: []string{"127.0.0.1"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			z := &fakeZone{value: txtValue, aa: true, nsNames: tc.nsNames, a: tc.a}
+
+			var overUDP, overTCP atomic.Int32
+			addr := startServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+				if req.RecursionDesired {
+					z.ServeDNS(w, req)
+					return
+				}
+				if _, tcp := w.RemoteAddr().(*net.TCPAddr); tcp {
+					overTCP.Add(1)
+					z.ServeDNS(w, req)
+					return
+				}
+
+				// Over UDP the authoritative nameserver only says that the
+				// answer is too long.
+				overUDP.Add(1)
+				m := new(dns.Msg)
+				m.SetReply(req)
+				m.Authoritative = true
+				m.Truncated = true
+				_ = w.WriteMsg(m)
+			})
+
+			ready, detail := propagated(t, authoritativeOptions(addr))
+			if !ready {
+				t.Fatalf("Ready = false, detail = %q", detail)
+			}
+			if udp, tcp := overUDP.Load(), overTCP.Load(); udp != 1 || tcp != 1 {
+				t.Fatalf("authoritative queries: UDP = %d, TCP = %d, want 1 and 1", udp, tcp)
+			}
+		})
 	}
 }
 

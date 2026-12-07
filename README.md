@@ -106,12 +106,24 @@ What to do, best first:
 
 To reach the authoritative nameservers the check resolves their names through
 `recursive_nameservers` when the setting is filled, and through the system
-resolver otherwise. It queries their IPv4 addresses first. The first query of
-a check that times out is sent once more, to an address of the other family
-when the nameserver has one that can be reached, otherwise to another or the
-same address; when IPv6 answered where IPv4 timed out, the rest of that check
-asks over IPv6 first. An answer that arrives is final, so a working IPv6 route
-does not get the check around an interception of IPv4 only.
+resolver otherwise. It asks a nameserver's addresses in the order the system
+resolver gives them, which on a host with a global IPv6 address usually is
+IPv6 first; addresses that came from `recursive_nameservers` are asked IPv6
+first as well. An address the host has no route to costs no time: the next one
+is asked.
+
+The first query of a check that gets no answer within the query timeout of 10
+seconds is sent once more, to an address of the other family when the
+nameserver has one that can be reached, otherwise to another or the same
+address. When the other family answered, the rest of that check asks over it
+first. A host whose IPv6 or IPv4 is routed but leads nowhere so passes each
+check 10 seconds late instead of failing it. A second query that gets no
+answer fails the check until NGINX UI asks again. The check takes these extra
+steps, the lookups on `recursive_nameservers` and the retry, in its first 20
+seconds only.
+
+An answer that arrives is final, whichever address it came from: the check
+does not ask another address to get around an answer.
 `recursive_nameservers` does not get around a redirect of port 53, which
 catches the queries to those resolvers as well.
 
