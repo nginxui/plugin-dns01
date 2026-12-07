@@ -71,6 +71,11 @@ type Options struct {
 	// AuthoritativeNSPort is the port used to reach the authoritative
 	// nameservers. Empty means 53. For testing purposes only.
 	AuthoritativeNSPort string
+	// ExtraTime is how long, from the start of the check, it may take the
+	// steps that can make it longer than before: the retry and the lookups on
+	// the recursive nameservers. Zero means two query timeouts. For testing
+	// purposes only.
+	ExtraTime time.Duration
 }
 
 // Propagated reports whether the expected TXT record is visible. A record that
@@ -177,6 +182,12 @@ type client struct {
 	// lateUntil is when the check ends at the latest once one of those steps
 	// waited for a timeout. See lateContext.
 	lateUntil time.Time
+	// lookupTime is the time the lookups on the configured recursive
+	// nameservers took so far in this check. See lateContext.
+	lookupTime time.Duration
+	// sourceAddr returns the address this host would send a packet to dst
+	// from, without sending one. See systemOrder.
+	sourceAddr func(dst netip.Addr) (netip.Addr, bool)
 	// retried is set once a query to an authoritative nameserver that timed
 	// out was sent again. A check retries once, not once per nameserver.
 	retried bool
@@ -235,12 +246,12 @@ func (f family) first(a, b netip.Addr) int {
 // for one query that times out and its retry.
 const extraWindow = 2
 
-// lateWindow is the time, counted from the start of a check, by which a check
-// in which one of the extra steps waited for a timeout ends. With the default
-// query timeout it is 25 seconds, which leaves the host's 30 seconds for one
-// call some room.
-func lateWindow(timeout time.Duration) time.Duration {
-	return extraWindow*timeout + timeout/2
+// lateMargin is how long after extraUntil a check in which one of the extra
+// steps waited for a timeout ends at the latest: half a query timeout. With
+// the default query timeout that is 25 seconds from the start, which leaves
+// the host's 30 seconds for one call some room.
+func lateMargin(timeout time.Duration) time.Duration {
+	return timeout / 2
 }
 
 func newClient(opts Options) *client {
@@ -260,7 +271,11 @@ func newClient(opts Options) *client {
 		recursive = systemNameservers()
 	}
 
-	start := time.Now()
+	extraTime := opts.ExtraTime
+	if extraTime <= 0 {
+		extraTime = extraWindow * timeout
+	}
+	extraUntil := time.Now().Add(extraTime)
 
 	legoOpts := dns01.NewOptions()
 	legoOpts.RecursiveNameservers = recursive
@@ -276,8 +291,9 @@ func newClient(opts Options) *client {
 		tcp:                 &dns.Client{Net: "tcp", Timeout: timeout},
 		zone:                dns01.NewClient(legoOpts),
 		lookupIP:            net.DefaultResolver.LookupIP,
-		extraUntil:          start.Add(extraWindow * timeout),
-		lateUntil:           start.Add(lateWindow(timeout)),
+		extraUntil:          extraUntil,
+		lateUntil:           extraUntil.Add(lateMargin(timeout)),
+		sourceAddr:          sourceAddr,
 	}
 }
 
@@ -296,9 +312,9 @@ func (c *client) extraContext(ctx context.Context) (extra context.Context, cance
 	return extra, cancel, true
 }
 
-// lateContext bounds the rest of a check once the retry was taken or a lookup
-// on the configured recursive nameservers timed out: what follows has to be
-// over by lateUntil. Without it a check that waited for the retry could wait
+// lateContext bounds the rest of a check once the retry was taken, or once the
+// lookups on the configured recursive nameservers timed out or took a query
+// timeout in all: what follows has to be over by lateUntil. Without it a check that waited for the retry could wait
 // for one more timeout, on the next nameserver, and run past the 30 seconds
 // the host gives it, which loses the detail of that poll. A check that never
 // waited for an extra step is not bounded here, so it runs as long as it did
@@ -306,7 +322,7 @@ func (c *client) extraContext(ctx context.Context) (extra context.Context, cance
 // that failed the check before timed out, so there this cuts short only checks
 // that used to fail.
 func (c *client) lateContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if !c.retried && !c.noLookups && !c.noAAAA {
+	if !c.retried && !c.noLookups && !c.noAAAA && c.lookupTime < c.timeout {
 		return ctx, func() {}
 	}
 	return context.WithDeadline(ctx, c.lateUntil)
@@ -591,7 +607,10 @@ func (c *client) queryAuthoritative(ctx context.Context, fqdn, ns string) (*dns.
 		}
 		onRecursive = false
 
-		queue, _ = c.systemAddrs(ctx, ns)
+		queue, err = c.systemAddrs(ctx, ns)
+		if err != nil {
+			lastErr = fmt.Errorf("%w; system resolver: %w", lastErr, err)
+		}
 		queue = slices.DeleteFunc(queue, func(addr netip.Addr) bool {
 			return slices.Contains(tried, addr)
 		})
@@ -690,11 +709,8 @@ func (c *client) inOrder(addrs []netip.Addr) []netip.Addr {
 // goes to the nameserver that had the A records and to no other, since most
 // nameserver names have no AAAA record.
 //
-// The IPv6 addresses come first. Two separate answers have no order of their
-// own, and this is the one the system resolver gives on a host that has a
-// global IPv6 address, the only kind where the order decides anything: without
-// an IPv6 route these addresses fail right away and the IPv4 ones are asked at
-// no cost.
+// Two separate answers have no order of their own: systemOrder puts the
+// families in the order the system resolver would.
 //
 // A recursive nameserver that lets a lookup time out ends the lookups on them
 // for this check: the name, and every later one, is left to the system
@@ -708,6 +724,9 @@ func (c *client) lookupOnRecursive(ctx context.Context, name string) []netip.Add
 		return nil
 	}
 	defer cancel()
+
+	started := time.Now()
+	defer func() { c.lookupTime += time.Since(started) }()
 
 	for _, ns := range c.recursive {
 		if c.noLookups {
@@ -728,7 +747,7 @@ func (c *client) lookupOnRecursive(ctx context.Context, name string) []netip.Add
 			if isTimeout(err) {
 				c.noAAAA = true
 			}
-			addrs = append(v6, addrs...)
+			addrs = c.systemOrder(v6, addrs)
 		}
 		return addrs
 	}
@@ -750,6 +769,97 @@ func (c *client) lookupOnRecursive(ctx context.Context, name string) []netip.Add
 	}
 
 	return nil
+}
+
+// systemOrder joins the IPv6 and the IPv4 addresses of a name in the order
+// the system resolver gives on this host, so that the first query goes to the
+// family it went to when the system resolver resolved the name. Go's resolver
+// and getaddrinfo sort by RFC 6724, whose default policy puts a global IPv6
+// address first when the host reaches it from an IPv6 address of the same
+// scope and label, and IPv4 first when the source is a unique local (ULA),
+// link-local, 6to4 or Teredo address. Those are the cases where the order
+// decides anything: a family without a route fails right away and the next
+// address is asked at no cost.
+func (c *client) systemOrder(v6, v4 []netip.Addr) []netip.Addr {
+	if len(v6) == 0 || len(v4) == 0 {
+		return append(v6, v4...)
+	}
+	if src, ok := c.sourceAddr(v6[0]); ok && preferIPv6(src, v6[0]) {
+		return append(v6, v4...)
+	}
+	return append(v4, v6...)
+}
+
+// preferIPv6 tells whether RFC 6724's default policy puts the IPv6 address
+// dst, reached from src, before an IPv4 address: the scopes and the labels of
+// src and dst match (rules 2 and 5) and dst has a higher precedence than an
+// IPv4 address (rule 6).
+func preferIPv6(src, dst netip.Addr) bool {
+	if !src.Is6() || src.Is4In6() {
+		return false
+	}
+	srcPolicy, dstPolicy := rfc6724Policy(src), rfc6724Policy(dst)
+	return addrScope(src) == addrScope(dst) &&
+		srcPolicy.label == dstPolicy.label &&
+		dstPolicy.precedence > ipv4Precedence
+}
+
+// ipv4Precedence is the precedence of an IPv4 address, ::ffff:0:0/96.
+const ipv4Precedence = 35
+
+type policy struct{ precedence, label uint8 }
+
+// rfc6724Policy looks an IPv6 address up in the default policy table of
+// RFC 6724 section 2.1.
+func rfc6724Policy(addr netip.Addr) policy {
+	for _, row := range []struct {
+		prefix netip.Prefix
+		policy
+	}{
+		{netip.MustParsePrefix("::1/128"), policy{50, 0}},
+		{netip.MustParsePrefix("::ffff:0:0/96"), policy{ipv4Precedence, 4}},
+		{netip.MustParsePrefix("2002::/16"), policy{30, 2}},
+		{netip.MustParsePrefix("2001::/32"), policy{5, 5}},
+		{netip.MustParsePrefix("fc00::/7"), policy{3, 13}},
+		{netip.MustParsePrefix("::/96"), policy{1, 3}},
+		{netip.MustParsePrefix("fec0::/10"), policy{1, 11}},
+		{netip.MustParsePrefix("3ffe::/16"), policy{1, 12}},
+	} {
+		if row.prefix.Contains(addr) {
+			return row.policy
+		}
+	}
+	return policy{40, 1}
+}
+
+// addrScope tells loopback, link-local and global addresses apart, which is
+// all RFC 6724's rule 2 needs here.
+func addrScope(addr netip.Addr) int {
+	switch {
+	case addr.IsLoopback():
+		return 0
+	case addr.IsLinkLocalUnicast():
+		return 1
+	default:
+		return 2
+	}
+}
+
+// sourceAddr asks the kernel which address it would send a packet to dst from.
+// Connecting a UDP socket sends nothing. ok is false when the host has no
+// route to dst.
+func sourceAddr(dst netip.Addr) (netip.Addr, bool) {
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(dst, 53)))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	defer conn.Close()
+
+	local, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return local.AddrPort().Addr().Unmap(), true
 }
 
 // lookupAddrs returns the addresses one recursive nameserver has for a name.

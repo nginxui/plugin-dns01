@@ -24,6 +24,8 @@ const (
 	nsName2 = "ns2.nameservers.invalid."
 
 	// shortTimeout is the query timeout of the tests that let a query time out.
+	// They set ExtraTime as well, so that the retry and the lookups on the
+	// recursive nameservers do not depend on how fast the machine is.
 	shortTimeout = time.Second
 )
 
@@ -416,9 +418,10 @@ func TestFailureNamesTheNameserver(t *testing.T) {
 }
 
 // A dual-stack nameserver whose addresses come from the recursive nameservers
-// is asked over IPv6 first, which is where the system resolver's order sends
-// the query on a host with IPv6. The server on 127.0.0.1 holds another value
-// for the challenge: asking it would fail the check.
+// is asked in the order the system resolver would give, which for ::1 and
+// 127.0.0.1 is IPv6 first (RFC 6724 gives ::1 the highest precedence). The
+// server on 127.0.0.1 holds another value for the challenge: asking it would
+// fail the check.
 func TestDualStackNameserverOfTheRecursiveNameserversIsAskedOverIPv6First(t *testing.T) {
 	v4 := &fakeZone{value: "the-value-on-ipv4", aa: true, nsNames: []string{nsName}, a: []string{"127.0.0.1"}, aaaa: []string{"::1"}}
 	v6 := &fakeZone{value: txtValue, aa: true}
@@ -459,6 +462,7 @@ func TestQueryIsSentOnceMoreAfterATimeout(t *testing.T) {
 
 	opts := authoritativeOptions(addr)
 	opts.QueryTimeout = shortTimeout
+	opts.ExtraTime = time.Hour
 
 	ready, detail := propagated(t, opts)
 	if !ready {
@@ -479,6 +483,7 @@ func TestTwoTimeoutsFailTheCheck(t *testing.T) {
 
 	opts := authoritativeOptions(addr)
 	opts.QueryTimeout = shortTimeout
+	opts.ExtraTime = time.Hour
 
 	ready, detail := propagated(t, opts)
 	if ready {
@@ -511,6 +516,7 @@ func TestRetryGoesToTheOtherAddressFamily(t *testing.T) {
 
 	opts := authoritativeOptions(addr)
 	opts.QueryTimeout = shortTimeout
+	opts.ExtraTime = time.Hour
 
 	ready, detail := propagated(t, opts)
 	if !ready {
@@ -537,6 +543,7 @@ func TestUnreachableAddressDoesNotUseUpTheRetry(t *testing.T) {
 	opts := authoritativeOptions(addr)
 	opts.AuthoritativeNSPort = port
 	opts.QueryTimeout = shortTimeout
+	opts.ExtraTime = time.Hour
 
 	ready, detail := propagated(t, opts)
 	if !ready {
@@ -562,6 +569,7 @@ func TestRetryComesBackWhenTheOtherFamilyCannotBeReached(t *testing.T) {
 	opts := authoritativeOptions(addr)
 	opts.AuthoritativeNSPort = port
 	opts.QueryTimeout = shortTimeout
+	opts.ExtraTime = time.Hour
 
 	ready, detail := propagated(t, opts)
 	if !ready {
@@ -634,6 +642,7 @@ func TestOnlyOneQueryOfACheckIsRetried(t *testing.T) {
 
 	opts := authoritativeOptions(addr)
 	opts.QueryTimeout = shortTimeout
+	opts.ExtraTime = time.Hour
 
 	ready, detail := propagated(t, opts)
 	if ready {

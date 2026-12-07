@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,8 +105,32 @@ func addrStrings(addrs []netip.Addr) []string {
 	return out
 }
 
+// testClient is a client with a query timeout of one second. Its extra time
+// does not run out while a test waits for timeouts, so that no test depends on
+// how fast the machine is; the tests of the extra time set it themselves. It
+// reaches IPv6 addresses from a global IPv6 address, so that addresses from
+// the recursive nameservers are asked IPv6 first whatever this host has.
 func testClient(recursive ...string) *client {
-	return newClient(Options{Value: "v", RecursiveNameservers: recursive, QueryTimeout: time.Second})
+	c := newClient(Options{Value: "v", RecursiveNameservers: recursive, QueryTimeout: time.Second})
+	c.extraUntil = time.Now().Add(time.Hour)
+	c.lateUntil = c.extraUntil.Add(time.Hour)
+	c.sourceAddr = sourceFrom("2001:db8:ffff::1")
+	return c
+}
+
+// sourceFrom stands in for the kernel's choice of source address: IPv6
+// destinations are reached from src, IPv4 ones from 192.0.2.254. An empty src
+// means no IPv6 route.
+func sourceFrom(src string) func(netip.Addr) (netip.Addr, bool) {
+	return func(dst netip.Addr) (netip.Addr, bool) {
+		if dst.Is4() {
+			return netip.MustParseAddr("192.0.2.254"), true
+		}
+		if src == "" {
+			return netip.Addr{}, false
+		}
+		return netip.MustParseAddr(src), true
+	}
 }
 
 // Without configured recursive nameservers the name goes to the system
@@ -140,8 +165,8 @@ func TestNameserverAddrsWithoutRecursiveNameserversAsksTheSystemResolver(t *test
 	}
 }
 
-// The A and the AAAA records come in two answers: the IPv6 addresses go first,
-// each family in the order of its answer.
+// The A and the AAAA records come in two answers: from a global IPv6 address
+// the IPv6 addresses go first, each family in the order of its answer.
 func TestNameserverAddrsAsksTheConfiguredRecursiveNameservers(t *testing.T) {
 	addr, _ := startRecursive(t, addressHandler([]string{"192.0.2.1", "192.0.2.2"}, []string{"2001:db8::1"}))
 
@@ -628,15 +653,11 @@ func silent(dns.ResponseWriter, *dns.Msg) {}
 
 // systemClient is a client without configured recursive nameservers. Its
 // system resolver gives ips for every name, and the authoritative nameservers
-// are asked on port. Its extra time does not run out while a test waits for
-// timeouts, so that no test depends on how fast the machine is; the tests of
-// the extra time set it themselves.
+// are asked on port.
 func systemClient(port string, ips ...string) *client {
 	c := testClient()
 	c.nsPort = port
 	c.lookupIP = (&systemResolver{ips: parseIPs(ips...)}).lookup
-	c.extraUntil = time.Now().Add(time.Hour)
-	c.lateUntil = c.extraUntil.Add(time.Hour)
 	return c
 }
 
@@ -808,7 +829,7 @@ func TestQueryAuthoritativeFailsWhenTheOtherFamilyTimesOutToo(t *testing.T) {
 // query timeouts from the start of the check.
 func TestExtraContextEndsWithTheExtraTime(t *testing.T) {
 	before := time.Now()
-	c := testClient()
+	c := newClient(Options{Value: "v", QueryTimeout: time.Second})
 	after := time.Now()
 
 	const window = 2 * time.Second // testClient sets a query timeout of one second
@@ -880,12 +901,12 @@ func TestNameserverAddrsAsksTheSystemResolverAfterTheExtraTime(t *testing.T) {
 	}
 }
 
-// Once the retry was taken or a lookup on the recursive nameservers timed out,
-// the rest of the check has to be over by the late deadline, half a query
-// timeout after the extra time. A check that waited for none of them is not
-// bounded.
+// Once the retry was taken, or the lookups on the recursive nameservers timed
+// out or took a query timeout in all, the rest of the check has to be over by
+// the late deadline, half a query timeout after the extra time. A check that
+// waited for none of them is not bounded.
 func TestLateContextBoundsTheCheckOnlyAfterAnExtraWait(t *testing.T) {
-	c := testClient()
+	c := newClient(Options{Value: "v", QueryTimeout: time.Second})
 	if got, want := c.lateUntil.Sub(c.extraUntil), 500*time.Millisecond; got != want {
 		t.Fatalf("late deadline is %v after the extra time, want %v", got, want)
 	}
@@ -903,6 +924,7 @@ func TestLateContextBoundsTheCheckOnlyAfterAnExtraWait(t *testing.T) {
 		{name: "retry", set: func(c *client) { c.retried = true }},
 		{name: "address lookup timed out", set: func(c *client) { c.noLookups = true }},
 		{name: "AAAA lookup timed out", set: func(c *client) { c.noAAAA = true }},
+		{name: "lookups took a query timeout", set: func(c *client) { c.lookupTime = c.timeout }},
 	}
 
 	for _, tc := range cases {
@@ -965,5 +987,111 @@ func TestSystemAddrsEndsByTheLateDeadline(t *testing.T) {
 	}
 	if !deadline.Equal(c.lateUntil) {
 		t.Fatalf("lookup deadline = %v, want the late deadline %v", deadline, c.lateUntil)
+	}
+}
+
+// Addresses from the recursive nameservers are put in the order the system
+// resolver would give: IPv6 first only where RFC 6724's default policy puts it
+// first, which depends on the address the host reaches it from.
+func TestSystemOrderFollowsTheSourceAddress(t *testing.T) {
+	v6 := []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2")}
+	v4 := []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}
+	ipv6First := []string{"2001:db8::1", "2001:db8::2", "192.0.2.1", "192.0.2.2"}
+	ipv4First := []string{"192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"}
+
+	cases := []struct {
+		name string
+		src  string
+		want []string
+	}{
+		{name: "global IPv6 source", src: "2001:db8:ffff::1", want: ipv6First},
+		{name: "unique local source", src: "fd00::1", want: ipv4First},
+		{name: "link-local source", src: "fe80::1", want: ipv4First},
+		{name: "6to4 source", src: "2002:c000:201::1", want: ipv4First},
+		{name: "Teredo source", src: "2001:0:4136:e378::1", want: ipv4First},
+		{name: "no IPv6 route", src: "", want: ipv4First},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient()
+			c.sourceAddr = sourceFrom(tc.src)
+
+			got := addrStrings(c.systemOrder(slices.Clone(v6), slices.Clone(v4)))
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("order = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("one family only", func(t *testing.T) {
+		c := testClient()
+		c.sourceAddr = func(netip.Addr) (netip.Addr, bool) {
+			t.Fatal("the source address was looked up for a single family")
+			return netip.Addr{}, false
+		}
+		if got := addrStrings(c.systemOrder(nil, slices.Clone(v4))); !slices.Equal(got, addrStrings(v4)) {
+			t.Fatalf("order = %v, want %v", got, v4)
+		}
+		if got := addrStrings(c.systemOrder(slices.Clone(v6), nil)); !slices.Equal(got, addrStrings(v6)) {
+			t.Fatalf("order = %v, want %v", got, v6)
+		}
+	})
+
+	t.Run("loopback", func(t *testing.T) {
+		if !preferIPv6(netip.IPv6Loopback(), netip.IPv6Loopback()) {
+			t.Fatal("::1 reached from ::1 is not put before IPv4")
+		}
+	})
+}
+
+// On a host whose IPv6 address is a unique local one, a dual-stack nameserver
+// resolved on the recursive nameservers is asked over IPv4 first, as the
+// system resolver would.
+func TestNameserverAddrsAsksIPv4FirstFromAUniqueLocalAddress(t *testing.T) {
+	addr, _ := startRecursive(t, addressHandler([]string{"192.0.2.1"}, []string{"2001:db8::1"}))
+
+	c := testClient(addr)
+	c.sourceAddr = sourceFrom("fd00::1")
+
+	addrs, _, err := c.nameserverAddrs(t.Context(), testNameserver)
+	if err != nil {
+		t.Fatalf("nameserverAddrs: %v", err)
+	}
+	if got, want := addrStrings(addrs), []string{"192.0.2.1", "2001:db8::1"}; !slices.Equal(got, want) {
+		t.Fatalf("addresses = %v, want %v", got, want)
+	}
+}
+
+// The kernel's source address is read without sending anything.
+func TestSourceAddrOfTheLoopbackAddress(t *testing.T) {
+	src, ok := sourceAddr(netip.MustParseAddr("127.0.0.1"))
+	if !ok || src != netip.MustParseAddr("127.0.0.1") {
+		t.Fatalf("source = %v (%v), want 127.0.0.1", src, ok)
+	}
+}
+
+// When no address from the recursive nameservers can be reached and the
+// system resolver fails too, the detail keeps both errors.
+func TestQueryAuthoritativeKeepsTheSystemResolversError(t *testing.T) {
+	closed, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	_, port, _ := net.SplitHostPort(closed.LocalAddr().String())
+	_ = closed.Close()
+
+	recursive, _ := startRecursive(t, addressHandler([]string{"127.0.0.1"}, nil))
+
+	c := testClient(recursive)
+	c.nsPort = port
+	c.lookupIP = (&systemResolver{err: errors.New("lookup failed")}).lookup
+
+	_, err = c.queryAuthoritative(t.Context(), testChallenge, testNameserver)
+	if err == nil {
+		t.Fatal("err = nil, want the errors of the address and of the system resolver")
+	}
+	if msg := err.Error(); !strings.Contains(msg, "127.0.0.1:"+port) || !strings.Contains(msg, "system resolver: lookup failed") {
+		t.Fatalf("err = %v, want the error of 127.0.0.1:%s and of the system resolver", err, port)
 	}
 }

@@ -108,21 +108,25 @@ To reach the authoritative nameservers the check resolves their names through
 `recursive_nameservers` when the setting is filled, and through the system
 resolver otherwise. It asks a nameserver's addresses in the order the system
 resolver gives them, which on a host with a global IPv6 address usually is
-IPv6 first; addresses that came from `recursive_nameservers` are asked IPv6
-first as well. An address the host has no route to costs no time: the next one
-is asked.
+IPv6 first. Addresses that came from `recursive_nameservers` are put in the
+order the system resolver would give (RFC 6724): IPv6 first when the host
+reaches them from a global IPv6 address, IPv4 first when its IPv6 address is a
+unique local (ULA), link-local, 6to4 or Teredo one. An address the host has no
+route to costs no time: the next one is asked.
 
 The first query of a check that gets no answer within the query timeout of 10
 seconds is sent once more, to an address of the other family when the
 nameserver has one that can be reached, otherwise to another or the same
 address. When the other family answered, the rest of that check asks over it
 first. A host on which the family asked first is routed but leads nowhere so
-passes each check 10 seconds late instead of failing it. A second query that
-gets no answer fails the check until NGINX UI asks again. The check takes
-these extra steps, the lookups on `recursive_nameservers` and the retry, in
-its first 20 seconds only, and once one of them waited for an answer that did
-not come, it ends 25 seconds after it started at the latest, within the 30
-seconds NGINX UI gives one check.
+usually passes each check 10 seconds late instead of failing it; it still
+fails when a nameserver has addresses of that family only, or when slow
+resolvers leave the first timeout past the check's first 20 seconds. A second
+query that gets no answer fails the check until NGINX UI asks again. The check
+takes these extra steps, the lookups on `recursive_nameservers` and the retry,
+in its first 20 seconds only. Once the retry was taken, or those lookups timed
+out or took 10 seconds in all, the check ends 25 seconds after it started at
+the latest, within the 30 seconds NGINX UI gives one check.
 
 An answer that arrives is final, whichever address it came from: the check
 does not ask another address to get around an answer.
