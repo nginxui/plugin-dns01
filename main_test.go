@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,5 +148,73 @@ func TestValidateAcceptsCompleteCredentials(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("validate: %v", err)
+	}
+}
+
+// runAsPlugin makes the test binary behave as the plugin.
+const runAsPlugin = "DNS01_TEST_RUN_AS_PLUGIN"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(runAsPlugin) != "" {
+		main()
+	}
+	os.Exit(m.Run())
+}
+
+// TestLogLinesStayOffTheProtocol runs the plugin as a process and has lego log a
+// line during a request. The line must reach stderr, and stdout must hold
+// nothing but protocol messages.
+func TestLogLinesStayOffTheProtocol(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), os.Args[0])
+	cmd.Env = append(os.Environ(), runAsPlugin+"=1")
+	var stdout, stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	host := jsonrpc.NewConn(io.TeeReader(out, &stdout), stdin)
+	host.Handle(protocol.MethodHostLog, func(context.Context, json.RawMessage) (any, error) {
+		return protocol.EmptyResult{}, nil
+	})
+	served := make(chan struct{})
+	go func() { defer close(served); _ = host.Serve(t.Context()) }()
+
+	if err := host.Call(t.Context(), protocol.MethodInitialize, protocol.InitializeParams{
+		Host: protocol.HostInfo{Version: "3.0.0", OS: "linux", Arch: "amd64", Locale: "en"},
+	}, nil); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	// lego warns that this kind of key is deprecated. Nothing is contacted.
+	for range 2 {
+		if err := host.Call(t.Context(), protocol.MethodDNS01Validate, protocol.DNS01ValidateParams{
+			Provider: "hetzner", Config: map[string]string{"HETZNER_API_KEY": "Inv3ntedLegacyKey"},
+		}, nil); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+	}
+	if err := host.Notify(t.Context(), protocol.MethodExit, nil); err != nil {
+		t.Fatalf("exit: %v", err)
+	}
+	<-served
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("the plugin stopped with %v: %s", err, stderr.String())
+	}
+
+	for line := range strings.Lines(stdout.String()) {
+		if !json.Valid([]byte(line)) {
+			t.Errorf("stdout holds a line that is no protocol message: %q", line)
+		}
+	}
+	if got := strings.Count(stderr.String(), "deprecated"); got < 2 {
+		t.Errorf("stderr holds %d warnings, want one per call: %s", got, stderr.String())
 	}
 }

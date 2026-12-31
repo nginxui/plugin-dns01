@@ -7,6 +7,7 @@ require (
 	github.com/go-acme/lego/v5 v5.5.2
 	github.com/miekg/dns v1.1.73
 	github.com/nginxui/plugin-sdk-go v0.1.2
+	github.com/sirupsen/logrus v1.9.4
 )
 
 require (
@@ -155,7 +156,6 @@ require (
 	github.com/selectel/domains-go v1.1.0 // indirect
 	github.com/selectel/go-selvpcclient/v4 v4.2.0 // indirect
 	github.com/shopspring/decimal v1.4.0 // indirect
-	github.com/sirupsen/logrus v1.9.4 // indirect
 	github.com/softlayer/softlayer-go v1.2.1 // indirect
 	github.com/softlayer/xmlrpc v0.0.0-20200409220501-5f089df7cb7e // indirect
 	github.com/sony/gobreaker/v2 v2.4.0 // indirect

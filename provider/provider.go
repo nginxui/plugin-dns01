@@ -9,7 +9,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -225,6 +224,8 @@ func (h *Handler) solve(ctx context.Context, req sdk.DNS01Request, present bool)
 	if err := applyCNAMEOption(scope, req.Options); err != nil {
 		return sdk.Internal(err.Error())
 	}
+	secrets := exportedCredentials(cfg)
+	defer redactLogs(cfg.Code, secrets)()
 
 	// Set before the provider is built: some providers bind the default
 	// client's zone lookup in their constructor.
@@ -244,7 +245,7 @@ func (h *Handler) solve(ctx context.Context, req sdk.DNS01Request, present bool)
 		var err error
 		p, err = dnsproviders.NewDNSChallengeProviderByName(req.Provider)
 		if err != nil {
-			return configError(cfg, req.Config, err)
+			return configError(cfg, req.Config, secrets, err)
 		}
 	}
 
@@ -258,7 +259,7 @@ func (h *Handler) solve(ctx context.Context, req sdk.DNS01Request, present bool)
 	if present {
 		sdk.Infof("dns01: presenting %s via %s", req.EffectiveFQDN, req.Provider)
 		if err := p.Present(ctx, req.Domain, req.Token, req.KeyAuth); err != nil {
-			return sdk.Internal(err.Error())
+			return sdk.Internal(secrets.message(req.Provider, "publishing the record", err))
 		}
 		h.keepPresented(key, p)
 		return nil
@@ -266,7 +267,7 @@ func (h *Handler) solve(ctx context.Context, req sdk.DNS01Request, present bool)
 
 	sdk.Infof("dns01: cleaning up %s via %s", req.EffectiveFQDN, req.Provider)
 	if err := p.CleanUp(ctx, req.Domain, req.Token, req.KeyAuth); err != nil {
-		return sdk.Internal(err.Error())
+		return sdk.Internal(secrets.message(req.Provider, "removing the record", err))
 	}
 	return nil
 }
@@ -368,9 +369,12 @@ func (h *Handler) Options(ctx context.Context, params protocol.DNS01OptionsParam
 		return protocol.DNS01OptionsResult{}, sdk.Internal("could not export the provider configuration: " + err.Error())
 	}
 
+	secrets := exportedCredentials(cfg)
+	defer redactLogs(cfg.Code, secrets)()
+
 	p, err := dnsproviders.NewDNSChallengeProviderByName(params.Provider)
 	if err != nil {
-		return protocol.DNS01OptionsResult{}, configError(cfg, params.Config, err)
+		return protocol.DNS01OptionsResult{}, configError(cfg, params.Config, secrets, err)
 	}
 
 	timeout, interval := h.defaultTimings(ctx)
@@ -418,8 +422,11 @@ func (h *Handler) Validate(_ context.Context, providerCode string, config map[st
 		return sdk.Internal("could not export the provider configuration: " + err.Error())
 	}
 
+	secrets := exportedCredentials(cfg)
+	defer redactLogs(cfg.Code, secrets)()
+
 	if _, err := dnsproviders.NewDNSChallengeProviderByName(providerCode); err != nil {
-		return configError(cfg, config, err)
+		return configError(cfg, config, secrets, err)
 	}
 	return nil
 }
@@ -498,18 +505,16 @@ func boolOption(options map[string]any, key string) bool {
 const missingCredentialsPrefix = "some credentials information are missing:"
 
 // configError maps a provider constructor failure onto an invalid config error
-// naming the offending field when it can be identified. The user's values are
-// never included.
-func configError(cfg catalog.Config, config map[string]string, err error) error {
-	var rpcErr *protocol.Error
-	if errors.As(err, &rpcErr) {
-		return rpcErr
+// naming the offending field when it can be identified. The message holds no
+// credential.
+func configError(cfg catalog.Config, config map[string]string, secrets credentials, err error) error {
+	field := missingField(cfg, config, err)
+	if field == "" {
+		// The provider quotes the value it cannot read, which the message
+		// leaves out, so name its field instead.
+		field = secrets.fieldIn(err.Error())
 	}
-
-	if field := missingField(cfg, config, err); field != "" {
-		return sdk.InvalidConfig(field, err.Error())
-	}
-	return sdk.InvalidConfig("", err.Error())
+	return sdk.InvalidConfig(field, secrets.message(cfg.Code, "reading the configuration", err))
 }
 
 func missingField(cfg catalog.Config, config map[string]string, err error) string {
