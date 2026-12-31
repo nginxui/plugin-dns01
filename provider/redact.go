@@ -177,27 +177,27 @@ func keyLines(key string) []string {
 // also when its scheme is missing or misspelled. Any other value has none.
 func addressCredentials(address string) []string {
 	rest := address[len(reScheme.FindString(address)):]
-	authority := rest
-	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
-		authority = rest[:end]
-	}
+	hasScheme := strings.Contains(address, "://")
 	parsed, err := url.Parse(address)
 
 	var found []string
-	login := ""
-	if at := strings.LastIndex(authority, "@"); at >= 0 {
-		login = authority[:at]
-	} else if at := strings.LastIndex(rest, "@"); at >= 0 && err != nil {
-		// A password with a "/" or "#" that is not encoded. The error of the
-		// parser repeats the pieces of it.
-		login = rest[:at]
-		_, password, _ := strings.Cut(login, ":")
-		found = append(found, strings.FieldsFunc(password, func(r rune) bool { return strings.ContainsRune("/?#:", r) })...)
-	}
-	switch name, password, ok := strings.Cut(login, ":"); {
+	at := strings.LastIndex(rest, "@")
+	login := rest[:max(at, 0)]
+	name, password, _ := strings.Cut(login, ":")
+	isEncoded := !strings.ContainsAny(login, "/?#")
+	switch {
 	case password != "":
 		found = append(found, password, unescapePercent(password))
-	case ok, len(name) >= minPart && strings.Contains(address, "://"):
+		if !isEncoded {
+			// A "/", "?" or "#" in the password ends the host for the parser,
+			// so messages repeat the pieces of it.
+			for piece := range strings.FieldsFuncSeq(password, func(r rune) bool { return strings.ContainsRune("/?#:@", r) }) {
+				if err != nil || len(piece) >= minCut {
+					found = append(found, piece)
+				}
+			}
+		}
+	case strings.HasSuffix(login, ":"), len(name) >= minPart && hasScheme && !strings.Contains(name, "?"):
 		// A token can stand alone in front of the "@".
 		found = append(found, name, unescapePercent(name))
 	}
