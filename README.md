@@ -152,16 +152,20 @@ using different accounts of the same vendor never see each other's values. A
 value wrapped in matching single or double quotes is unquoted first, which
 makes a pasted `"token"` behave like a bare token.
 
-Error messages and log lines of the plugin do not contain the credentials of the
-configuration. A file the configuration names is not covered. The text
-of an error comes from the provider code or the vendor's API, so before it
-leaves the plugin every value of a secret field, and the login in an address,
-is replaced with `***`, also where it is URL encoded, escaped or in base64. The login and the query of any URL are dropped.
-Provider, reason, status code and host stay. The log lines of the providers
-reach the plugin log, with the output of the program of the `exec` provider. A message that repeats a value in
+Error messages and log lines of the plugin do not contain the credentials of
+the configuration. A file the configuration names is not covered. The text of
+an error comes from the provider code or the vendor's API, so before it leaves
+the plugin every value of a secret field, and the login in an address, is
+replaced with `***`, also where it is URL encoded, escaped or in base64. The
+login and the query of any URL are dropped.
+
+Provider, reason, status code and host stay. A message that repeats a value in
 a way that cannot be cut out, such as a password of two letters, is reduced to
 these. When a provider cannot be built, the plugin also reports the name of the
 offending field, not its value.
+
+The output of a program that a provider runs, such as the one of the `exec`
+provider, is neither logged nor a part of an error. Its exit code is.
 
 A field counts as a credential when the form marks it as secret. The plugin
 derives that from its name and label, and `catalog/overrides.json` corrects it.

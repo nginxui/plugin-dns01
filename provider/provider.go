@@ -225,7 +225,7 @@ func (h *Handler) solve(ctx context.Context, req sdk.DNS01Request, present bool)
 		return sdk.Internal(err.Error())
 	}
 	secrets := exportedCredentials(cfg)
-	defer redactLogs(secrets)()
+	defer redactLogs(cfg.Code, secrets)()
 
 	// Set before the provider is built: some providers bind the default
 	// client's zone lookup in their constructor.
@@ -370,7 +370,7 @@ func (h *Handler) Options(ctx context.Context, params protocol.DNS01OptionsParam
 	}
 
 	secrets := exportedCredentials(cfg)
-	defer redactLogs(secrets)()
+	defer redactLogs(cfg.Code, secrets)()
 
 	p, err := dnsproviders.NewDNSChallengeProviderByName(params.Provider)
 	if err != nil {
@@ -423,7 +423,7 @@ func (h *Handler) Validate(_ context.Context, providerCode string, config map[st
 	}
 
 	secrets := exportedCredentials(cfg)
-	defer redactLogs(secrets)()
+	defer redactLogs(cfg.Code, secrets)()
 
 	if _, err := dnsproviders.NewDNSChallengeProviderByName(providerCode); err != nil {
 		return configError(cfg, config, secrets, err)

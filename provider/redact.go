@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unicode"
 	"unicode/utf16"
@@ -56,6 +57,20 @@ var (
 	reSecretName  = regexp.MustCompile(`(?i)key|secret|token|password|passphrase`)
 	reStatusCode  = regexp.MustCompile(`(?i)\bstatus(?:[ _]?code)?["':=\s\[]*([1-5][0-9]{2})\b`)
 	urlTrailChars = `.,:;)]}`
+
+	// programOutputs match the places where an error quotes the output of a
+	// program that a cloud's client ran to sign in. The first group stays.
+	programOutputs = []*regexp.Regexp{
+		// Azure command line tools.
+		regexp.MustCompile(`((?:AzureCLI|AzureDeveloperCLI|AzurePowerShell)Credential: )(?s:.+?)(\n\t[A-Za-z]+Credential: |\nTo troubleshoot|$)`),
+		// The credential_process of an AWS profile.
+		regexp.MustCompile(`(parse failed of process output: )(?s:.*)(, error: )`),
+		// The executable of a Google external account.
+		regexp.MustCompile(`(unable to parse "?[a-z ]+"?(?:: |\nResponse: ))(?s:.*)()$`),
+		regexp.MustCompile(`(contains unsuccessful response: )(?s:.*)()$`),
+	}
+	// reProgramState matches what the clients say themselves instead.
+	reProgramState = regexp.MustCompile(`^(?:exit status \d+|signal: [a-z ]+|executable not found on path)$`)
 
 	// pairFields are the fields lego reads as a "name:password" list.
 	pairFields = []string{"DNSHOMEDE_CREDENTIALS", "HURRICANE_TOKENS", "MYADDR_PRIVATE_KEYS_MAPPING", "SYSE_CREDENTIALS"}
@@ -282,6 +297,7 @@ func (c credentials) redact(text string) (string, bool) {
 	if len(text) > maxText {
 		return "", false
 	}
+	text = dropProgramOutput(text)
 	// All of them are looked up in the original text: one can be a part of
 	// another, and the rest would not be recognized.
 	lower := lowerASCII(text)
@@ -310,6 +326,21 @@ func (c credentials) redact(text string) (string, bool) {
 
 	text = reURL.ReplaceAllStringFunc(replaceSpans(text, spans), shortenURL)
 	return text, !c.in(text)
+}
+
+// dropProgramOutput cuts the output of a program out of an error. It can hold
+// secrets that are not in the configuration.
+func dropProgramOutput(text string) string {
+	for _, re := range programOutputs {
+		text = re.ReplaceAllStringFunc(text, func(match string) string {
+			m := re.FindStringSubmatch(match)
+			if output := match[len(m[1]) : len(match)-len(m[2])]; reProgramState.MatchString(output) {
+				return match
+			}
+			return m[1] + "(program output left out)" + m[2]
+		})
+	}
+	return text
 }
 
 // in reports whether a text holds a credential in any encoding.
@@ -497,32 +528,51 @@ func unescapeBackslash(text string) string {
 	return reBackslash.ReplaceAllString(text, "$1")
 }
 
+// nullFile takes what is dropped. It stays open, because a client can keep it.
+var nullFile = sync.OnceValues(func() (*os.File, error) { return os.OpenFile(os.DevNull, os.O_WRONLY, 0) })
+
 // redactLogs keeps the credentials out of what lego and the clients of the
 // vendors log, and returns the function that puts the loggers back. stdout is the
 // stream of the plugin protocol, which the SDK holds on its own, so lego's log
-// goes to stderr, where the host reads log lines, and what a provider prints is
-// dropped. All of these are process wide, so the caller must hold envMu until
-// then.
-func redactLogs(c credentials) (restore func()) {
-	previousLego, previousStd, previousStdout := legolog.Default(), stdlog.Writer(), os.Stdout
-	legolog.SetDefault(slog.New(slog.NewTextHandler(redactingWriter{os.Stderr, c}, nil)))
+// goes to stderr, where the host reads log lines.
+//
+// What is printed past the loggers is dropped: an answer can repeat a request,
+// and a program a provider runs can print secrets of its own.
+//
+// All of these are process wide, so the caller must hold envMu until then.
+func redactLogs(provider string, c credentials) (restore func()) {
+	previousLego, previousStd, previousLogrus := legolog.Default(), stdlog.Writer(), logrus.StandardLogger().Out
+	previousStdout, previousStderr := os.Stdout, os.Stderr
+
+	var lego slog.Handler = slog.NewTextHandler(redactingWriter{previousStderr, c}, nil)
+	if provider == "exec" {
+		lego = programOutputFilter{lego}
+	}
+	legolog.SetDefault(slog.New(lego))
 	stdlog.SetOutput(redactingWriter{previousStd, c})
 	// logrus holds stderr on its own.
-	previousLogrus := logrus.StandardLogger().Out
 	logrus.SetOutput(redactingWriter{previousLogrus, c})
-	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if err == nil {
-		os.Stdout = null
+	if null, err := nullFile(); err == nil {
+		os.Stdout, os.Stderr = null, null
 	}
 	return func() {
 		legolog.SetDefault(previousLego)
 		stdlog.SetOutput(previousStd)
 		logrus.SetOutput(previousLogrus)
-		if err == nil {
-			os.Stdout = previousStdout
-			_ = null.Close()
-		}
+		os.Stdout, os.Stderr = previousStdout, previousStderr
 	}
+}
+
+// programOutputFilter drops the lines lego's exec provider logs. These are the
+// output of the program, each as a message without attributes, unlike the lines
+// of lego itself.
+type programOutputFilter struct{ slog.Handler }
+
+func (f programOutputFilter) Handle(ctx context.Context, record slog.Record) error {
+	if record.NumAttrs() == 0 {
+		return nil
+	}
+	return f.Handler.Handle(ctx, record)
 }
 
 // redactingWriter writes log lines, one per call, without the credentials.

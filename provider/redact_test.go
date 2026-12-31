@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -471,7 +472,7 @@ func TestLogLinesHoldNoCredentials(t *testing.T) {
 	defer func() { os.Stderr = previousStderr }()
 	previousLego := legolog.Default()
 
-	restore := redactLogs(credentials{{field: "DUCKDNS_TOKEN", text: inventedKey}, {field: "OTHER", text: "k7"}})
+	restore := redactLogs("duckdns", credentials{{field: "DUCKDNS_TOKEN", text: inventedKey}, {field: "OTHER", text: "k7"}})
 	failure := errors.New(`Get "https://www.duckdns.org/update?token=` + url.QueryEscape(inventedKey) + `": no such host`)
 	legolog.Warn("duckdns: failed", legolog.ErrorAttr(failure), slog.String("token", inventedKey))
 	legolog.Warn("the key k7 is short")
@@ -548,4 +549,123 @@ func TestCallsRedactLogs(t *testing.T) {
 		t.Error("infoblox logged nothing, so this test covers nothing")
 	}
 	assertNoCredential(t, std.String(), "pa55w0rdInv", inventedKey)
+}
+
+// captureOutput returns what is written to stdout, stderr and the standard log
+// while run runs.
+func captureOutput(t *testing.T, run func()) string {
+	t.Helper()
+	file, err := os.Create(filepath.Join(t.TempDir(), "output"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	stdout, stderr, std := os.Stdout, os.Stderr, stdlog.Writer()
+	os.Stdout, os.Stderr = file, file
+	stdlog.SetOutput(file)
+	defer func() {
+		os.Stdout, os.Stderr = stdout, stderr
+		stdlog.SetOutput(std)
+	}()
+	run()
+	output, err := os.ReadFile(file.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(output)
+}
+
+// writeProgram writes a shell script that prints on stdout and stderr.
+func writeProgram(t *testing.T, code int) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "program")
+	script := fmt.Sprintf("#!/bin/sh\necho Inv3ntedMarkerOut\necho 'dns01: Inv3ntedMarkerErr key=value' >&2\nexit %d\n", code)
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestExecProgramOutputIsDropped(t *testing.T) {
+	for _, code := range []int{0, 3} {
+		t.Run(fmt.Sprintf("exit code %d", code), func(t *testing.T) {
+			req := sdk.DNS01Request{
+				Provider: "exec", Config: map[string]string{"EXEC_PATH": writeProgram(t, code)},
+				Options: map[string]any{protocol.DNS01OptionDisableCNAME: true},
+				Domain:  "example.com", Token: "token", KeyAuth: "key-auth",
+			}
+			h := New()
+			for name, call := range map[string]func(context.Context, sdk.DNS01Request) error{"present": h.Present, "cleanup": h.CleanUp} {
+				var err error
+				output := captureOutput(t, func() { err = call(t.Context(), req) })
+				if strings.Contains(output, "Inv3ntedMarker") {
+					t.Errorf("%s: the log holds the output of the program: %s", name, output)
+				}
+				if code == 0 {
+					if err != nil {
+						t.Errorf("%s: %v", name, err)
+					}
+					continue
+				}
+				message := protocolError(t, err).Message
+				if strings.Contains(message, "Inv3ntedMarker") {
+					t.Errorf("%s: the error holds the output of the program: %s", name, message)
+				}
+				assertContains(t, message, "exec", "exit status 3")
+			}
+		})
+	}
+}
+
+// TestCredentialProgramOutputIsDropped runs the credential_process of an AWS
+// profile. Without credentials no request is sent.
+func TestCredentialProgramOutputIsDropped(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(config, []byte("[default]\nregion = us-east-1\ncredential_process = "+writeProgram(t, 0)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("AWS_CONFIG_FILE", config)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none"))
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+	var err *protocol.Error
+	output := captureOutput(t, func() { err = presentError(t, "route53", map[string]string{"AWS_REGION": "us-east-1"}) })
+	if strings.Contains(output+err.Message, "Inv3ntedMarker") {
+		t.Errorf("the output of the program is in the log or the error: %s\n%s", output, err.Message)
+	}
+	assertContains(t, err.Message, "route53", "process output")
+}
+
+func TestLegoLinesOfExecStay(t *testing.T) {
+	envMu.Lock()
+	defer envMu.Unlock()
+	output := captureOutput(t, func() {
+		defer redactLogs("exec", nil)()
+		legolog.Info("dns01: Found CNAME entry.", slog.String("cname", "target.example.com"))
+		legolog.Info("Inv3ntedMarkerOut")
+	})
+	assertContains(t, output, "Found CNAME entry", "target.example.com")
+	if strings.Contains(output, "Inv3ntedMarker") {
+		t.Errorf("log = %s", output)
+	}
+}
+
+func TestProgramOutputInErrors(t *testing.T) {
+	const left = "(program output left out)"
+	for text, want := range map[string]string{
+		"azuredns: AzureCLICredential: ERROR: marker\nmore marker": "azuredns: AzureCLICredential: " + left,
+		"azuredns: DefaultAzureCredential: failed to acquire a token.\nAttempted credentials:\n\tAzureCLICredential: marker\n\tAzureDeveloperCLICredential: executable not found on path\nTo troubleshoot, visit https://aka.ms/x": "azuredns: DefaultAzureCredential: failed to acquire a token.\nAttempted credentials:\n\tAzureCLICredential: " + left + "\n\tAzureDeveloperCLICredential: executable not found on path\nTo troubleshoot, visit https://aka.ms/x",
+		"AzureCLICredential: exit status 1":                                                 "AzureCLICredential: exit status 1",
+		"parse failed of process output: marker\nmarker, error: invalid character 'm'":      "parse failed of process output: " + left + ", error: invalid character 'm'",
+		`credentials: unable to parse "response": marker`:                                   `credentials: unable to parse "response": ` + left,
+		"oauth2/google/externalaccount: unable to parse response\nResponse: marker\nmarker": "oauth2/google/externalaccount: unable to parse response\nResponse: " + left,
+		"credentials: response contains unsuccessful response: (401) marker":                "credentials: response contains unsuccessful response: " + left,
+	} {
+		if got := credentials(nil).message("x", "publishing the record", errors.New(text)); got != want {
+			t.Errorf("message = %q, want %q", got, want)
+		}
+	}
 }
