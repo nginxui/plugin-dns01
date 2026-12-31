@@ -22,6 +22,7 @@ import (
 	legolog "github.com/go-acme/lego/v5/log"
 	sdk "github.com/nginxui/plugin-sdk-go"
 	"github.com/nginxui/plugin-sdk-go/protocol"
+	"github.com/sirupsen/logrus"
 
 	"github.com/nginxui/plugin-dns01/catalog"
 )
@@ -406,6 +407,8 @@ func TestCredentialsOfConfiguration(t *testing.T) {
 			map[string]string{"HURRICANE_TOKENS": "example.com sesame,example.org:abcdef"}},
 		{"names of a list stay", "myaddr", "homeserver: incorrect pair: homeserver:sesame:x", "homeserver: incorrect pair: homeserver:***",
 			map[string]string{"MYADDR_PRIVATE_KEYS_MAPPING": "homeserver:sesame:x,work2024:abcdef"}},
+		{"words of a passphrase", "httpreq", "failed to verify certificate: x509", "failed to verify certificate: x509",
+			map[string]string{"HTTPREQ_PASSWORD": "correct horse certificate"}},
 		{"numbers stay", "duckdns", "expired at 2024-01-02", "expired at 2024-01-02",
 			map[string]string{"DUCKDNS_TOKEN": "Summer.2024"}},
 		{"part of a word", "duckdns", "duckdns: refused", "duckdns: publishing the record failed; the full message is left out because it may repeat a credential",
@@ -521,6 +524,18 @@ func TestCallsRedactLogs(t *testing.T) {
 		"INFOBLOX_HOST": "user:pa55w0rdInv@dns.example.com", "INFOBLOX_USERNAME": "user", "INFOBLOX_PASSWORD": inventedKey,
 	})
 	assertNoCredential(t, logged.Message, "pa55w0rdInv", inventedKey)
+
+	// bindman logs through logrus. Nothing listens on this address.
+	var viaLogrus bytes.Buffer
+	previousLogrus := logrus.StandardLogger().Out
+	logrus.SetOutput(&viaLogrus)
+	defer logrus.SetOutput(previousLogrus)
+	refused := presentError(t, "bindman", map[string]string{"BINDMAN_MANAGER_ADDRESS": "http://Inv3ntedT0kenZq@127.0.0.1:1"})
+	assertNoCredential(t, refused.Message, "Inv3ntedT0kenZq")
+	if viaLogrus.Len() == 0 {
+		t.Error("bindman logged nothing, so this test covers nothing")
+	}
+	assertNoCredential(t, viaLogrus.String(), "Inv3ntedT0kenZq")
 
 	os.Stdout = previousStdout
 	_ = write.Close()

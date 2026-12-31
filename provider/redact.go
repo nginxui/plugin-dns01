@@ -22,6 +22,7 @@ import (
 	"unicode/utf16"
 
 	legolog "github.com/go-acme/lego/v5/log"
+	"github.com/sirupsen/logrus"
 
 	"github.com/nginxui/plugin-dns01/catalog"
 )
@@ -135,7 +136,7 @@ func credentialParts(value string) []string {
 
 	return slices.DeleteFunc(strings.FieldsFunc(value, func(r rune) bool {
 		return unicode.IsSpace(r) || strings.ContainsRune(",:;|.", r)
-	}), func(part string) bool { return len(part) < minPart })
+	}), func(part string) bool { return !isKeyLike(part) })
 }
 
 // documentSecrets returns the values of a JSON document whose name says that
@@ -173,6 +174,12 @@ func keyLines(key string) []string {
 	return lines
 }
 
+// isKeyLike tells a part that can be a key from the words of a passphrase, which
+// are in ordinary messages too.
+func isKeyLike(part string) bool {
+	return len(part) >= minPart && strings.ContainsFunc(part, unicode.IsDigit)
+}
+
 // addressCredentials returns the login and the query values inside an address,
 // also when its scheme is missing or misspelled. Any other value has none.
 func addressCredentials(address string) []string {
@@ -204,7 +211,7 @@ func addressCredentials(address string) []string {
 
 	if err == nil {
 		for _, values := range parsed.Query() {
-			found = append(found, slices.DeleteFunc(values, func(v string) bool { return len(v) < minPart })...)
+			found = append(found, slices.DeleteFunc(values, func(v string) bool { return !isKeyLike(v) })...)
 		}
 	}
 	return found
@@ -500,6 +507,9 @@ func redactLogs(c credentials) (restore func()) {
 	previousLego, previousStd, previousStdout := legolog.Default(), stdlog.Writer(), os.Stdout
 	legolog.SetDefault(slog.New(slog.NewTextHandler(redactingWriter{os.Stderr, c}, nil)))
 	stdlog.SetOutput(redactingWriter{previousStd, c})
+	// logrus holds stderr on its own.
+	previousLogrus := logrus.StandardLogger().Out
+	logrus.SetOutput(redactingWriter{previousLogrus, c})
 	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err == nil {
 		os.Stdout = null
@@ -507,6 +517,7 @@ func redactLogs(c credentials) (restore func()) {
 	return func() {
 		legolog.SetDefault(previousLego)
 		stdlog.SetOutput(previousStd)
+		logrus.SetOutput(previousLogrus)
 		if err == nil {
 			os.Stdout = previousStdout
 			_ = null.Close()
