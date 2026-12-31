@@ -1473,6 +1473,14 @@
         }
       ]
     },
+    "namesilo": {
+      "fields": {
+        "NAMESILO_API_KEY": {
+          "label": "API key",
+          "secret": true
+        }
+      }
+    },
     "namesurfer": {
       "fields": {
         "NAMESURFER_VIEW": {
@@ -1736,6 +1744,14 @@
       "fields": {
         "YANDEX_PDD_TOKEN": {
           "label": "PDD token",
+          "secret": true
+        }
+      }
+    },
+    "zilore": {
+      "fields": {
+        "ZILORE_ACCESS_KEY": {
+          "label": "Access key",
           "secret": true
         }
       }

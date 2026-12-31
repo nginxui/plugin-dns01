@@ -7979,8 +7979,9 @@
           "fields": [
             {
               "key": "NAMESILO_API_KEY",
-              "label": "Client ID",
-              "group": "credential"
+              "label": "API key",
+              "group": "credential",
+              "secret": true
             },
             {
               "key": "NAMESILO_POLLING_INTERVAL",
@@ -12184,8 +12185,9 @@
           "fields": [
             {
               "key": "ZILORE_ACCESS_KEY",
-              "label": "Access key ID",
-              "group": "credential"
+              "label": "Access key",
+              "group": "credential",
+              "secret": true
             },
             {
               "key": "ZILORE_POLLING_INTERVAL",
