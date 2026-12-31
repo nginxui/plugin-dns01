@@ -70,8 +70,10 @@ var (
 	}
 	// reAzureTool starts what a command line tool of Azure printed.
 	reAzureTool = regexp.MustCompile(`(?:AzureCLI|AzureDeveloperCLI|AzurePowerShell)Credential: `)
-	// reAzureHelp is what the client adds behind it.
-	reAzureHelp = regexp.MustCompile(`\.?\sTo troubleshoot, visit https://aka\.ms/\S+$`)
+	// reNextEntry starts the next entry in a list of sign-in methods.
+	reNextEntry = regexp.MustCompile(`\n\t[^\t]`)
+	// reAzureHelp is what the client adds at the very end.
+	reAzureHelp = regexp.MustCompile(`\.? To troubleshoot, visit https://aka\.ms/azsdk/go/identity/troubleshoot#(?:azure-cli|azd|azure-pwsh)$`)
 	// reAzureState matches what the client says itself instead of an output.
 	reAzureState = regexp.MustCompile(`^(?:exit status \d+|signal: [a-z ]+|executable not found on path)$`)
 
@@ -338,22 +340,22 @@ func dropProgramOutput(text string) string {
 		text = re.ReplaceAllString(text, "${1}"+left+"${2}")
 	}
 
+	at := reAzureTool.FindStringIndex(text)
+	if at == nil {
+		return text
+	}
+	// The client indents the lines of an entry by two tabs when it lists what it
+	// tried, so there one tab starts the next entry. Without a list it passes the
+	// output on as it is, and nothing in it can be trusted to be the end. The
+	// heading only counts in front of the first output, which could imitate it.
+	isList := strings.Contains(text[:at[0]], "\nAttempted credentials:\n\t")
 	var out strings.Builder
-	for {
-		at := reAzureTool.FindStringIndex(text)
-		if at == nil {
-			out.WriteString(text)
-			return out.String()
-		}
+	for ; at != nil; at = reAzureTool.FindStringIndex(text) {
 		out.WriteString(text[:at[1]])
 		text = text[at[1]:]
-		// The next entry of a list starts with one tab, and a further line of
-		// this one with two.
-		end := 0
-		for ; end < len(text); end++ {
-			if strings.HasPrefix(text[end:], "\n\t") && !strings.HasPrefix(text[end:], "\n\t\t") {
-				break
-			}
+		end := len(text)
+		if next := reNextEntry.FindStringIndex(text); isList && next != nil {
+			end = next[0]
 		}
 		output := text[:end]
 		help := reAzureHelp.FindString(output)
@@ -363,6 +365,7 @@ func dropProgramOutput(text string) string {
 		out.WriteString(output + help)
 		text = text[end:]
 	}
+	return out.String() + text
 }
 
 // in reports whether a text holds a credential in any encoding.

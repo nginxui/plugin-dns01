@@ -669,12 +669,22 @@ func TestProgramOutputInErrors(t *testing.T) {
 			"\n\tAzureCLICredential: " + left + cut +
 			"\n\tAzureDeveloperCLICredential: " + left + cut +
 			"\n\tAzurePowerShellCredential: " + left + cut,
-		"\n\tAzureCLICredential: executable not found on path\n\tAzureDeveloperCLICredential: marker": "\n\tAzureCLICredential: executable not found on path\n\tAzureDeveloperCLICredential: " + left,
-		"parse failed of process output: marker\nmarker, error: invalid character 'm'":                "parse failed of process output: " + left + ", error: invalid character 'm'",
-		`credentials: unable to parse "response": marker`:                                             `credentials: unable to parse "response": ` + left,
-		"oauth2/google/externalaccount: unable to parse response\nResponse: marker\nmarker":           "oauth2/google/externalaccount: unable to parse response\nResponse: " + left,
-		"credentials: response contains unsuccessful response: (401) marker":                          "credentials: response contains unsuccessful response: " + left,
-		"unable to parse credential type: unexpected end of JSON input":                               "unable to parse credential type: unexpected end of JSON input",
+		"\nAttempted credentials:\n\tAzureCLICredential: executable not found on path\n\tAzureDeveloperCLICredential: marker": "\nAttempted credentials:\n\tAzureCLICredential: executable not found on path\n\tAzureDeveloperCLICredential: " + left,
+		// Without a list the output is not indented, whatever it looks like.
+		"AzureCLICredential: ERROR: marker\n\tmarker\n\nmarker" + help:                                                   "AzureCLICredential: " + left + cut,
+		"AzureCLICredential: ERROR\n\tOtherCredential: marker" + help:                                                    "AzureCLICredential: " + left + cut,
+		"AzureCLICredential: ERROR\nAttempted credentials:\n\tAzureCLICredential: exit status 1\n\tOther: marker" + help: "AzureCLICredential: " + left + cut,
+		"AzureCLICredential: ERROR" + help + "\n\tmarker" + help:                                                         "AzureCLICredential: " + left + cut,
+		"AzureCLICredential: ERROR. To troubleshoot, visit https://aka.ms/marker" + help:                                 "AzureCLICredential: " + left + cut,
+		"AzureCLICredential: exit status 1\n\tmarker" + help:                                                             "AzureCLICredential: " + left + cut,
+		// In a list the client indents it, whatever it looks like.
+		"x\nAttempted credentials:\n\tAzureCLICredential: ERROR\n\t\t\tmarker\n\t\tOtherCredential: marker" + help + "\n\t\tmarker" + help +
+			"\n\tManagedIdentityCredential: not available": "x\nAttempted credentials:\n\tAzureCLICredential: " + left + cut + "\n\tManagedIdentityCredential: not available",
+		"parse failed of process output: marker\nmarker, error: invalid character 'm'":      "parse failed of process output: " + left + ", error: invalid character 'm'",
+		`credentials: unable to parse "response": marker`:                                   `credentials: unable to parse "response": ` + left,
+		"oauth2/google/externalaccount: unable to parse response\nResponse: marker\nmarker": "oauth2/google/externalaccount: unable to parse response\nResponse: " + left,
+		"credentials: response contains unsuccessful response: (401) marker":                "credentials: response contains unsuccessful response: " + left,
+		"unable to parse credential type: unexpected end of JSON input":                     "unable to parse credential type: unexpected end of JSON input",
 	} {
 		got := credentials(nil).message("x", "publishing the record", errors.New(text))
 		if got != want {
@@ -694,8 +704,14 @@ func TestProgramOutputInErrors(t *testing.T) {
 // gives a token, so no request is sent.
 func TestAzureToolOutputIsDropped(t *testing.T) {
 	dir := t.TempDir()
+	script := `#!/bin/sh
+printf 'ERROR: Inv3ntedMarker1\n\tInv3ntedMarker2\n\n\tOtherCredential: Inv3ntedMarker3\n' >&2
+printf 'Attempted credentials:\n\tAzureCLICredential: exit status 1\n\tInv3ntedMarker4\n' >&2
+printf 'To troubleshoot, visit https://aka.ms/Inv3ntedMarker5\nInv3ntedMarker6' >&2
+exit 7
+`
 	for _, tool := range []string{"az", "azd", "pwsh"} {
-		if err := os.Rename(writeProgram(t, 7), filepath.Join(dir, tool)); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -703,10 +719,20 @@ func TestAzureToolOutputIsDropped(t *testing.T) {
 	// Leaves out the managed identity, which would ask the network.
 	t.Setenv("AZURE_TOKEN_CREDENTIALS", "dev")
 
-	var err *protocol.Error
-	output := captureOutput(t, func() { err = presentError(t, "azuredns", map[string]string{}) })
-	if strings.Contains(output+err.Message, "Inv3ntedMarker") {
-		t.Errorf("the output of a tool is in the log or the error: %s\n%s", output, err.Message)
+	for name, tt := range map[string]struct {
+		config map[string]string
+		want   []string
+	}{
+		"one tool":   {map[string]string{"AZURE_AUTH_METHOD": "cli"}, []string{"AzureCLICredential: (program output left out)"}},
+		"every tool": {map[string]string{}, []string{"AzureCLICredential: (program", "AzureDeveloperCLICredential: (program"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var err *protocol.Error
+			output := captureOutput(t, func() { err = presentError(t, "azuredns", tt.config) })
+			if strings.Contains(output+err.Message, "Inv3ntedMarker") {
+				t.Errorf("the output of a tool is in the log or the error: %s\n%s", output, err.Message)
+			}
+			assertContains(t, err.Message, tt.want...)
+		})
 	}
-	assertContains(t, err.Message, "AzureCLICredential: (program", "AzureDeveloperCLICredential: (program")
 }
