@@ -59,18 +59,21 @@ var (
 	urlTrailChars = `.,:;)]}`
 
 	// programOutputs match the places where an error quotes the output of a
-	// program that a cloud's client ran to sign in. The first group stays.
+	// program that a cloud's client ran to sign in. The groups stay.
 	programOutputs = []*regexp.Regexp{
-		// Azure command line tools.
-		regexp.MustCompile(`((?:AzureCLI|AzureDeveloperCLI|AzurePowerShell)Credential: )(?s:.+?)(\n\t[A-Za-z]+Credential: |\nTo troubleshoot|$)`),
 		// The credential_process of an AWS profile.
-		regexp.MustCompile(`(parse failed of process output: )(?s:.*)(, error: )`),
+		regexp.MustCompile(`(?s)(parse failed of process output: ).*(, error: )`),
 		// The executable of a Google external account.
-		regexp.MustCompile(`(unable to parse "?[a-z ]+"?(?:: |\nResponse: ))(?s:.*)()$`),
-		regexp.MustCompile(`(contains unsuccessful response: )(?s:.*)()$`),
+		regexp.MustCompile(`(?s)(unable to parse "(?:response|output file)": ).*()$`),
+		regexp.MustCompile(`(?s)(externalaccount: unable to parse (?:response|output file)\nResponse: ).*()$`),
+		regexp.MustCompile(`(?s)(contains unsuccessful response: ).*()$`),
 	}
-	// reProgramState matches what the clients say themselves instead.
-	reProgramState = regexp.MustCompile(`^(?:exit status \d+|signal: [a-z ]+|executable not found on path)$`)
+	// reAzureTool starts what a command line tool of Azure printed.
+	reAzureTool = regexp.MustCompile(`(?:AzureCLI|AzureDeveloperCLI|AzurePowerShell)Credential: `)
+	// reAzureHelp is what the client adds behind it.
+	reAzureHelp = regexp.MustCompile(`\.?\sTo troubleshoot, visit https://aka\.ms/\S+$`)
+	// reAzureState matches what the client says itself instead of an output.
+	reAzureState = regexp.MustCompile(`^(?:exit status \d+|signal: [a-z ]+|executable not found on path)$`)
 
 	// pairFields are the fields lego reads as a "name:password" list.
 	pairFields = []string{"DNSHOMEDE_CREDENTIALS", "HURRICANE_TOKENS", "MYADDR_PRIVATE_KEYS_MAPPING", "SYSE_CREDENTIALS"}
@@ -236,7 +239,7 @@ func addressCredentials(address string) []string {
 // repeats one in a way that cannot be cut out is described by operation,
 // reason, status code and host instead.
 func (c credentials) message(provider, operation string, err error) string {
-	if text, ok := c.redact(err.Error()); ok {
+	if text, ok := c.redact(dropProgramOutput(err.Error())); ok {
 		return text
 	}
 
@@ -297,7 +300,6 @@ func (c credentials) redact(text string) (string, bool) {
 	if len(text) > maxText {
 		return "", false
 	}
-	text = dropProgramOutput(text)
 	// All of them are looked up in the original text: one can be a part of
 	// another, and the rest would not be recognized.
 	lower := lowerASCII(text)
@@ -331,16 +333,36 @@ func (c credentials) redact(text string) (string, bool) {
 // dropProgramOutput cuts the output of a program out of an error. It can hold
 // secrets that are not in the configuration.
 func dropProgramOutput(text string) string {
+	const left = "(program output left out)"
 	for _, re := range programOutputs {
-		text = re.ReplaceAllStringFunc(text, func(match string) string {
-			m := re.FindStringSubmatch(match)
-			if output := match[len(m[1]) : len(match)-len(m[2])]; reProgramState.MatchString(output) {
-				return match
-			}
-			return m[1] + "(program output left out)" + m[2]
-		})
+		text = re.ReplaceAllString(text, "${1}"+left+"${2}")
 	}
-	return text
+
+	var out strings.Builder
+	for {
+		at := reAzureTool.FindStringIndex(text)
+		if at == nil {
+			out.WriteString(text)
+			return out.String()
+		}
+		out.WriteString(text[:at[1]])
+		text = text[at[1]:]
+		// The next entry of a list starts with one tab, and a further line of
+		// this one with two.
+		end := 0
+		for ; end < len(text); end++ {
+			if strings.HasPrefix(text[end:], "\n\t") && !strings.HasPrefix(text[end:], "\n\t\t") {
+				break
+			}
+		}
+		output := text[:end]
+		help := reAzureHelp.FindString(output)
+		if output = strings.TrimSuffix(output, help); !reAzureState.MatchString(output) {
+			output = left
+		}
+		out.WriteString(output + help)
+		text = text[end:]
+	}
 }
 
 // in reports whether a text holds a credential in any encoding.
@@ -583,8 +605,10 @@ type redactingWriter struct {
 
 func (r redactingWriter) Write(line []byte) (int, error) {
 	text, ok := r.c.redact(string(line))
-	if !ok {
-		text = "a log line is left out because it may repeat a credential\n"
+	// The logger may have quoted the error.
+	unquoted := strings.NewReplacer(`\"`, `"`, `\n`, "\n", `\t`, "\t").Replace(string(line))
+	if !ok || dropProgramOutput(unquoted) != unquoted {
+		text = "a log line is left out because it may hold a credential\n"
 	}
 	if _, err := io.WriteString(r.w, text); err != nil {
 		return 0, fmt.Errorf("write log line: %w", err)

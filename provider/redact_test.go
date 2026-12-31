@@ -654,18 +654,59 @@ func TestLegoLinesOfExecStay(t *testing.T) {
 }
 
 func TestProgramOutputInErrors(t *testing.T) {
-	const left = "(program output left out)"
+	const (
+		left = "(program output left out)"
+		help = ". To troubleshoot, visit https://aka.ms/azsdk/go/identity/troubleshoot#azure-cli"
+		cut  = ". To troubleshoot, visit https://aka.ms/azsdk/go/identity/troubleshoot#***"
+	)
 	for text, want := range map[string]string{
-		"azuredns: AzureCLICredential: ERROR: marker\nmore marker": "azuredns: AzureCLICredential: " + left,
-		"azuredns: DefaultAzureCredential: failed to acquire a token.\nAttempted credentials:\n\tAzureCLICredential: marker\n\tAzureDeveloperCLICredential: executable not found on path\nTo troubleshoot, visit https://aka.ms/x": "azuredns: DefaultAzureCredential: failed to acquire a token.\nAttempted credentials:\n\tAzureCLICredential: " + left + "\n\tAzureDeveloperCLICredential: executable not found on path\nTo troubleshoot, visit https://aka.ms/x",
-		"AzureCLICredential: exit status 1":                                                 "AzureCLICredential: exit status 1",
-		"parse failed of process output: marker\nmarker, error: invalid character 'm'":      "parse failed of process output: " + left + ", error: invalid character 'm'",
-		`credentials: unable to parse "response": marker`:                                   `credentials: unable to parse "response": ` + left,
-		"oauth2/google/externalaccount: unable to parse response\nResponse: marker\nmarker": "oauth2/google/externalaccount: unable to parse response\nResponse: " + left,
-		"credentials: response contains unsuccessful response: (401) marker":                "credentials: response contains unsuccessful response: " + left,
+		"azuredns: AzureCLICredential: ERROR: marker\nmore marker" + help: "azuredns: AzureCLICredential: " + left + cut,
+		"azuredns: AzureCLICredential: exit status 7" + help:              "azuredns: AzureCLICredential: exit status 7" + cut,
+		"DefaultAzureCredential: failed to acquire a token.\nAttempted credentials:" +
+			"\n\tAzureCLICredential: marker 1\n\t\tAzureCLICredential: marker 1b" + help +
+			"\n\tAzureDeveloperCLICredential: marker 2" + help +
+			"\n\tAzurePowerShellCredential: marker 3" + help: "DefaultAzureCredential: failed to acquire a token.\nAttempted credentials:" +
+			"\n\tAzureCLICredential: " + left + cut +
+			"\n\tAzureDeveloperCLICredential: " + left + cut +
+			"\n\tAzurePowerShellCredential: " + left + cut,
+		"\n\tAzureCLICredential: executable not found on path\n\tAzureDeveloperCLICredential: marker": "\n\tAzureCLICredential: executable not found on path\n\tAzureDeveloperCLICredential: " + left,
+		"parse failed of process output: marker\nmarker, error: invalid character 'm'":                "parse failed of process output: " + left + ", error: invalid character 'm'",
+		`credentials: unable to parse "response": marker`:                                             `credentials: unable to parse "response": ` + left,
+		"oauth2/google/externalaccount: unable to parse response\nResponse: marker\nmarker":           "oauth2/google/externalaccount: unable to parse response\nResponse: " + left,
+		"credentials: response contains unsuccessful response: (401) marker":                          "credentials: response contains unsuccessful response: " + left,
+		"unable to parse credential type: unexpected end of JSON input":                               "unable to parse credential type: unexpected end of JSON input",
 	} {
-		if got := credentials(nil).message("x", "publishing the record", errors.New(text)); got != want {
+		got := credentials(nil).message("x", "publishing the record", errors.New(text))
+		if got != want {
 			t.Errorf("message = %q, want %q", got, want)
 		}
+
+		// A log line with such an output is left out as a whole.
+		var log bytes.Buffer
+		slog.New(slog.NewTextHandler(redactingWriter{&log, nil}, nil)).Warn("failed", legolog.ErrorAttr(errors.New(text)))
+		if strings.Contains(log.String(), "marker") || strings.Count(log.String(), "\n") != 1 {
+			t.Errorf("log = %q", log.String())
+		}
 	}
+}
+
+// TestAzureToolOutputIsDropped lets the client run fake tools. None of them
+// gives a token, so no request is sent.
+func TestAzureToolOutputIsDropped(t *testing.T) {
+	dir := t.TempDir()
+	for _, tool := range []string{"az", "azd", "pwsh"} {
+		if err := os.Rename(writeProgram(t, 7), filepath.Join(dir, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	// Leaves out the managed identity, which would ask the network.
+	t.Setenv("AZURE_TOKEN_CREDENTIALS", "dev")
+
+	var err *protocol.Error
+	output := captureOutput(t, func() { err = presentError(t, "azuredns", map[string]string{}) })
+	if strings.Contains(output+err.Message, "Inv3ntedMarker") {
+		t.Errorf("the output of a tool is in the log or the error: %s\n%s", output, err.Message)
+	}
+	assertContains(t, err.Message, "AzureCLICredential: (program", "AzureDeveloperCLICredential: (program")
 }
