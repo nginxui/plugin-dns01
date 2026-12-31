@@ -33,8 +33,9 @@ const (
 	// one is a part of ordinary words, and cutting it out would tell where it
 	// is, so such a text is dropped as a whole.
 	minCut = 4
-	// minPart is the length from which a part of a credential counts as one,
-	// see isKeyLike.
+	// minPart is the length from which a part of a credential counts as one.
+	// Shorter ones are words and numbers of ordinary texts. A credential below
+	// it is only cut out where it stands as a word of its own.
 	minPart = 8
 	// minKeyLine is the length from which a line of a private key counts.
 	minKeyLine = 16
@@ -47,12 +48,16 @@ var (
 	reBase64      = regexp.MustCompile(`[A-Za-z0-9+/_-]{6,}`)
 	rePercent     = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
 	reUnicode     = regexp.MustCompile(`(?:\\[uU][0-9A-Fa-f]{4})+`)
+	reLongUnicode = regexp.MustCompile(`\\U00[0-9A-Fa-f]{6}`)
 	reHexEscape   = regexp.MustCompile(`\\x[0-9A-Fa-f]{2}`)
 	reBackslash   = regexp.MustCompile(`\\([^A-Za-z0-9])`)
-	reDomain      = regexp.MustCompile(`^[A-Za-z0-9_*-]+(?:\.[A-Za-z0-9_-]+)+\.?$`)
+	reScheme      = regexp.MustCompile(`^(?:[A-Za-z][A-Za-z0-9+.-]*://|https?:/*)`)
 	reSecretName  = regexp.MustCompile(`(?i)key|secret|token|password|passphrase`)
 	reStatusCode  = regexp.MustCompile(`(?i)\bstatus(?:[ _]?code)?["':=\s\[]*([1-5][0-9]{2})\b`)
 	urlTrailChars = `.,:;)]}`
+
+	// pairFields are the fields lego reads as a "name:password" list.
+	pairFields = []string{"DNSHOMEDE_CREDENTIALS", "HURRICANE_TOKENS", "MYADDR_PRIVATE_KEYS_MAPPING", "SYSE_CREDENTIALS"}
 )
 
 // credential is one text no message may repeat and the form field it is from.
@@ -80,9 +85,11 @@ func exportedCredentials(cfg catalog.Config) credentials {
 		switch {
 		case value == "":
 			continue
+		case slices.Contains(pairFields, field.Key):
+			texts = append([]string{value}, pairCredentials(value)...)
 		case field.Secret:
 			texts = append([]string{value}, credentialParts(value)...)
-		case strings.Contains(value, "://"):
+		default:
 			texts = addressCredentials(value)
 		}
 		for _, text := range texts {
@@ -94,9 +101,22 @@ func exportedCredentials(cfg catalog.Config) credentials {
 	return found
 }
 
+// pairCredentials returns the passwords of a "name:password" list. An item
+// that is no pair is one as a whole, because the provider quotes it.
+func pairCredentials(value string) []string {
+	var found []string
+	for item := range strings.SplitSeq(value, ",") {
+		if _, password, ok := strings.Cut(item, ":"); ok {
+			item = password
+		}
+		found = append(found, item)
+	}
+	return found
+}
+
 // credentialParts returns the parts of a secret value a message can repeat on
-// their own: the passwords of a "domain:password" list, the lines of a private
-// key, the secrets of a JSON document and the halves of a "prefix.secret" key.
+// their own: the lines of a private key, the secrets of a JSON document and the
+// halves of a "prefix.secret" key.
 func credentialParts(value string) []string {
 	var document any
 	if json.Unmarshal([]byte(value), &document) == nil {
@@ -107,33 +127,15 @@ func credentialParts(value string) []string {
 	if strings.Contains(value, "-----BEGIN") {
 		return keyLines(value)
 	}
-	if decoded, err := base64.StdEncoding.DecodeString(value); err == nil &&
+	compact := strings.Join(strings.Fields(strings.NewReplacer("-", "+", "_", "/", "=", "").Replace(value)), "")
+	if decoded, err := base64.RawStdEncoding.DecodeString(compact); err == nil &&
 		(strings.HasPrefix(string(decoded), "{") || strings.HasPrefix(string(decoded), "-----BEGIN")) {
 		return credentialParts(string(decoded))
 	}
 
-	var parts []string
-	items := strings.Split(value, ",")
-	isDomainList := slices.ContainsFunc(items, func(item string) bool {
-		name, _, ok := strings.Cut(item, ":")
-		return ok && reDomain.MatchString(strings.TrimSpace(name))
-	})
-	for _, item := range items {
-		if isDomainList {
-			// Whatever is not a domain is a password, or a half of one with
-			// a comma in it.
-			if name, password, ok := strings.Cut(item, ":"); ok && reDomain.MatchString(strings.TrimSpace(name)) {
-				item = password
-			}
-			parts = append(parts, item)
-		}
-		for _, part := range strings.FieldsFunc(item, func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune(":;|.", r) }) {
-			if isKeyLike(part) {
-				parts = append(parts, part)
-			}
-		}
-	}
-	return parts
+	return slices.DeleteFunc(strings.FieldsFunc(value, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(",:;|.", r)
+	}), func(part string) bool { return len(part) < minPart })
 }
 
 // documentSecrets returns the values of a JSON document whose name says that
@@ -163,7 +165,7 @@ func documentSecrets(node any, name string) []string {
 // keyLines returns the lines of a private key.
 func keyLines(key string) []string {
 	var lines []string
-	for line := range strings.FieldsFuncSeq(strings.ReplaceAll(key, `\n`, "\n"), func(r rune) bool { return r == '\n' || r == '\r' }) {
+	for line := range strings.FieldsFuncSeq(strings.NewReplacer(`\n`, "\n", `\r`, "\r").Replace(key), func(r rune) bool { return r == '\n' || r == '\r' }) {
 		if line = strings.TrimSpace(line); len(line) >= minKeyLine && !strings.HasPrefix(line, "-----") {
 			lines = append(lines, line)
 		}
@@ -171,42 +173,38 @@ func keyLines(key string) []string {
 	return lines
 }
 
-// isKeyLike tells a part that can be a key from a word.
-func isKeyLike(part string) bool {
-	return len(part) >= minPart || len(part) >= minCut && strings.ContainsFunc(part, unicode.IsDigit)
-}
-
-// addressCredentials returns the login and the query values inside an address.
+// addressCredentials returns the login and the query values inside an address,
+// also when its scheme is missing or misspelled. Any other value has none.
 func addressCredentials(address string) []string {
-	_, rest, _ := strings.Cut(address, "://")
+	rest := address[len(reScheme.FindString(address)):]
 	authority := rest
 	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
 		authority = rest[:end]
 	}
+	parsed, err := url.Parse(address)
 
 	var found []string
 	login := ""
 	if at := strings.LastIndex(authority, "@"); at >= 0 {
 		login = authority[:at]
-	} else if _, err := url.Parse(address); err != nil {
+	} else if at := strings.LastIndex(rest, "@"); at >= 0 && err != nil {
 		// A password with a "/" or "#" that is not encoded. The error of the
 		// parser repeats the pieces of it.
-		if at := strings.LastIndex(rest, "@"); at >= 0 {
-			login = rest[:at]
-			_, password, _ := strings.Cut(login, ":")
-			found = append(found, strings.FieldsFunc(password, func(r rune) bool { return strings.ContainsRune("/?#:", r) })...)
-		}
+		login = rest[:at]
+		_, password, _ := strings.Cut(login, ":")
+		found = append(found, strings.FieldsFunc(password, func(r rune) bool { return strings.ContainsRune("/?#:", r) })...)
 	}
-	if name, password, ok := strings.Cut(login, ":"); ok {
+	switch name, password, ok := strings.Cut(login, ":"); {
+	case password != "":
 		found = append(found, password, unescapePercent(password))
-	} else if isKeyLike(name) {
+	case ok, len(name) >= minPart && strings.Contains(address, "://"):
 		// A token can stand alone in front of the "@".
 		found = append(found, name, unescapePercent(name))
 	}
 
-	if parsed, err := url.Parse(address); err == nil {
+	if err == nil {
 		for _, values := range parsed.Query() {
-			found = append(found, slices.DeleteFunc(values, func(v string) bool { return !isKeyLike(v) })...)
+			found = append(found, slices.DeleteFunc(values, func(v string) bool { return len(v) < minPart })...)
 		}
 	}
 	return found
@@ -286,7 +284,12 @@ func (c credentials) redact(text string) (string, bool) {
 			continue
 		}
 		for _, form := range writtenForms(cred.text) {
-			spans = appendSpans(spans, lower, lowerASCII(form))
+			found := appendSpans(nil, lower, lowerASCII(form))
+			if len(cred.text) < minPart && slices.ContainsFunc(found, func(s span) bool { return s.insideWord(text) }) {
+				// "***dns" would tell what is missing.
+				return "", false
+			}
+			spans = append(spans, found...)
 		}
 	}
 	for _, at := range reBase64.FindAllStringIndex(text, -1) {
@@ -337,6 +340,8 @@ func writtenForms(secret string) []string {
 		url.PathEscape(secret),
 		url.UserPassword("", secret).String()[1:],
 		html.EscapeString(secret),
+		// The way a "+" reads that was not encoded in a query.
+		strings.ReplaceAll(secret, "+", " "),
 	}
 	if encoded, err := json.Marshal(secret); err == nil {
 		forms = append(forms, string(encoded[1:len(encoded)-1]))
@@ -346,6 +351,12 @@ func writtenForms(secret string) []string {
 
 // span is a part of a text to cut out.
 type span struct{ start, end int }
+
+// insideWord reports whether a letter or digit stands right beside the span.
+func (s span) insideWord(text string) bool {
+	isWord := func(b byte) bool { return '0' <= b && b <= '9' || 'a' <= b|0x20 && b|0x20 <= 'z' }
+	return s.start > 0 && isWord(text[s.start-1]) || s.end < len(text) && isWord(text[s.end])
+}
 
 func appendSpans(spans []span, text, form string) []span {
 	for from := 0; form != ""; {
@@ -428,14 +439,15 @@ func (v *textViews) addBase64(word string) {
 		if strings.ContainsFunc(text, func(r rune) bool { return r == unicode.ReplacementChar || !unicode.IsPrint(r) }) {
 			v.binary = append(v.binary, text)
 		} else {
-			v.texts = append(v.texts, text)
+			// OAuth encodes the login before it goes into base64.
+			v.texts = append(v.texts, text, strings.ToLower(unescapePercent(string(decoded))))
 		}
 	}
 }
 
 func (v textViews) contain(secret string) bool {
-	lower := strings.ToLower(secret)
-	holds := func(view string) bool { return strings.Contains(view, lower) }
+	lower, unescaped := strings.ToLower(secret), strings.ToLower(unescapePercent(secret))
+	holds := func(view string) bool { return strings.Contains(view, lower) || strings.Contains(view, unescaped) }
 	return slices.ContainsFunc(v.texts, holds) || len(secret) >= minCut && slices.ContainsFunc(v.binary, holds)
 }
 
@@ -462,6 +474,10 @@ func unescapeBackslash(text string) string {
 		value, _ := strconv.ParseUint(escape[2:], 16, 8)
 		return string([]byte{byte(value)})
 	})
+	text = reLongUnicode.ReplaceAllStringFunc(text, func(escape string) string {
+		value, _ := strconv.ParseInt(escape[2:], 16, 32)
+		return string(rune(value))
+	})
 	text = reUnicode.ReplaceAllStringFunc(text, func(escape string) string {
 		// A character outside the basic plane is written as two escapes.
 		var units []uint16
@@ -475,15 +491,26 @@ func unescapeBackslash(text string) string {
 }
 
 // redactLogs keeps the credentials out of what lego and the clients of the
-// vendors log, and returns the function that puts the loggers back. They are
-// process wide, so the caller must hold envMu until then.
+// vendors log, and returns the function that puts the loggers back. stdout is the
+// stream of the plugin protocol, which the SDK holds on its own, so lego's log
+// goes to stderr, where the host reads log lines, and what a provider prints is
+// dropped. All of these are process wide, so the caller must hold envMu until
+// then.
 func redactLogs(c credentials) (restore func()) {
-	previousLego, previousStd := legolog.Default(), stdlog.Writer()
-	legolog.SetDefault(slog.New(slog.NewTextHandler(redactingWriter{os.Stdout, c}, nil)))
+	previousLego, previousStd, previousStdout := legolog.Default(), stdlog.Writer(), os.Stdout
+	legolog.SetDefault(slog.New(slog.NewTextHandler(redactingWriter{os.Stderr, c}, nil)))
 	stdlog.SetOutput(redactingWriter{previousStd, c})
+	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err == nil {
+		os.Stdout = null
+	}
 	return func() {
 		legolog.SetDefault(previousLego)
 		stdlog.SetOutput(previousStd)
+		if err == nil {
+			os.Stdout = previousStdout
+			_ = null.Close()
+		}
 	}
 }
 

@@ -327,6 +327,9 @@ func TestRedactEncodedForms(t *testing.T) {
 		"base64 for URLs":  base64.RawURLEncoding.EncodeToString([]byte(inventedKey)),
 		"Basic":            "Basic " + basic,
 		"Basic, encoded":   "Basic " + url.QueryEscape(basic),
+		"Basic of OAuth":   "Basic " + base64.StdEncoding.EncodeToString([]byte("id:"+url.QueryEscape(inventedKey))),
+		"long escapes":     `Inv3nted\U0000002B/Key\U00000026\U00000022Zq`,
+		"plus as a space":  strings.ReplaceAll(inventedKey, "+", " "),
 		"behind a path":    "/v1/x" + base64.RawURLEncoding.EncodeToString([]byte("user:"+inventedKey)),
 		"login of address": "https://user:" + url.PathEscape(inventedKey) + "@api.example.com/v1",
 	} {
@@ -386,6 +389,7 @@ func TestMessagesStayReadable(t *testing.T) {
 
 func TestCredentialsOfConfiguration(t *testing.T) {
 	document := `{"type":"service_account","project_id":"example-project","private_key":"-----BEGIN PRIVATE KEY-----\nMIIEvInv3ntedLineOne\nSecondInv3ntedLine22\n-----END PRIVATE KEY-----\n","client_email":"robot@example.com","token_uri":"https://oauth2.example.com/token"}`
+	unpadded := base64.RawURLEncoding.EncodeToString([]byte(document))
 	tests := []struct {
 		name, provider, text, want string
 		config                     map[string]string
@@ -394,6 +398,24 @@ func TestCredentialsOfConfiguration(t *testing.T) {
 			map[string]string{"GCE_SERVICE_ACCOUNT": document}},
 		{"names and zones stay", "hurricane", "wrong key s3cr for example.com", "wrong key *** for example.com",
 			map[string]string{"HURRICANE_TOKENS": "example.com:s3cr"}},
+		{"encoded document", "yandexcloud", "bad key SecondInv3ntedLine22", "bad key ***",
+			map[string]string{"YANDEX_CLOUD_IAM_TOKEN": unpadded}},
+		{"key with escaped line ends", "oraclecloud", "bad key SecondInv3ntedLine22.", "bad key ***.",
+			map[string]string{"OCI_PRIVATE_KEY": `-----BEGIN PRIVATE KEY-----\r\nSecondInv3ntedLine22\r\n-----END PRIVATE KEY-----`}},
+		{"list with words", "hurricane", "hurricane: incorrect pair: example.com sesame", "hurricane: incorrect pair: ***",
+			map[string]string{"HURRICANE_TOKENS": "example.com sesame,example.org:abcdef"}},
+		{"names of a list stay", "myaddr", "homeserver: incorrect pair: homeserver:sesame:x", "homeserver: incorrect pair: homeserver:***",
+			map[string]string{"MYADDR_PRIVATE_KEYS_MAPPING": "homeserver:sesame:x,work2024:abcdef"}},
+		{"numbers stay", "duckdns", "expired at 2024-01-02", "expired at 2024-01-02",
+			map[string]string{"DUCKDNS_TOKEN": "Summer.2024"}},
+		{"part of a word", "duckdns", "duckdns: refused", "duckdns: publishing the record failed; the full message is left out because it may repeat a credential",
+			map[string]string{"DUCKDNS_TOKEN": "duck"}},
+		{"address without a scheme", "httpreq", `Post "user:pa55w0rd@dns.example.com": unsupported protocol scheme "user"`, `Post "user:***@dns.example.com": unsupported protocol scheme "user"`,
+			map[string]string{"HTTPREQ_ENDPOINT": "user:pa55w0rd@dns.example.com"}},
+		{"address with a broken scheme", "httpreq", `Post "https:/user:pa55w0rd@dns.example.com/present": no Host`, `Post "https:/user:***@dns.example.com/present": no Host`,
+			map[string]string{"HTTPREQ_ENDPOINT": "https:/user:pa55w0rd@dns.example.com"}},
+		{"token as the user name", "httpreq", "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("k7tok3n:")), "Authorization: Basic ***=",
+			map[string]string{"HTTPREQ_ENDPOINT": "https://k7tok3n:@dns.example.com"}},
 		{"half of a key", "duckdns", "unknown secret Inv3ntedHalf", "unknown secret ***",
 			map[string]string{"DUCKDNS_TOKEN": "prefix.Inv3ntedHalf"}},
 		{"password inside an address", "httpreq", `parse "https://user:pa55/w0rd@dns.example.com": invalid port ":pa55" after host`, `parse "https://***@dns.example.com": invalid port ":***" after host`,
@@ -429,13 +451,13 @@ func TestLogLinesHoldNoCredentials(t *testing.T) {
 	previous := stdlog.Writer()
 	stdlog.SetOutput(&std)
 	defer stdlog.SetOutput(previous)
-	previousStdout := os.Stdout
+	previousStderr := os.Stderr
 	read, write, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.Stdout = write
-	defer func() { os.Stdout = previousStdout }()
+	os.Stderr = write
+	defer func() { os.Stderr = previousStderr }()
 	previousLego := legolog.Default()
 
 	restore := redactLogs(credentials{{field: "DUCKDNS_TOKEN", text: inventedKey}, {field: "OTHER", text: "k7"}})
@@ -460,4 +482,47 @@ func TestLogLinesHoldNoCredentials(t *testing.T) {
 	if legolog.Default() != previousLego || stdlog.Writer() != &std {
 		t.Error("the loggers were not put back")
 	}
+}
+
+// TestCallsRedactLogs makes sure that a call covers what the provider code logs
+// and prints.
+func TestCallsRedactLogs(t *testing.T) {
+	var std bytes.Buffer
+	previous := stdlog.Writer()
+	stdlog.SetOutput(&std)
+	defer stdlog.SetOutput(previous)
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousStdout := os.Stdout
+	os.Stdout = write
+	defer func() { os.Stdout = previousStdout }()
+
+	// pointdns prints the answer.
+	server := echoServer(t)
+	interceptHTTP(t, func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, network, server.Listener.Addr().String())
+	})
+	printed := presentError(t, "pointdns", map[string]string{"POINTDNS_USERNAME": "user", "POINTDNS_PASSWORD": inventedKey})
+	assertNoCredential(t, printed.Message, inventedKey)
+	assertContains(t, printed.Message, "pointdns", "403")
+
+	// infoblox logs the address it cannot parse. It never connects.
+	logged := presentError(t, "infoblox", map[string]string{
+		"INFOBLOX_HOST": "user:pa55w0rdInv@dns.example.com", "INFOBLOX_USERNAME": "user", "INFOBLOX_PASSWORD": inventedKey,
+	})
+	assertNoCredential(t, logged.Message, "pa55w0rdInv", inventedKey)
+
+	os.Stdout = previousStdout
+	_ = write.Close()
+	stdout, err := io.ReadAll(read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoCredential(t, string(stdout), inventedKey, "pa55w0rdInv")
+	if std.Len() == 0 {
+		t.Error("infoblox logged nothing, so this test covers nothing")
+	}
+	assertNoCredential(t, std.String(), "pa55w0rdInv", inventedKey)
 }
