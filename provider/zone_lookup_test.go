@@ -35,16 +35,29 @@ func startResolver(t *testing.T, zone string) *fakeResolver {
 
 	r := &fakeResolver{zone: dns.Fqdn(zone)}
 
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen udp: %v", err)
-	}
-	port := pc.LocalAddr().(*net.UDPAddr).Port
+	// The port is free for UDP, but may be taken for TCP. Then another one is
+	// tried.
+	var (
+		pc   net.PacketConn
+		ln   net.Listener
+		port int
+	)
+	for attempt := 1; ; attempt++ {
+		var err error
+		pc, err = net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen udp: %v", err)
+		}
+		port = pc.LocalAddr().(*net.UDPAddr).Port
 
-	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
+		ln, err = net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err == nil {
+			break
+		}
 		_ = pc.Close()
-		t.Fatalf("listen tcp: %v", err)
+		if attempt == 20 {
+			t.Fatalf("listen tcp: %v", err)
+		}
 	}
 
 	handler := dns.HandlerFunc(r.serveDNS)
